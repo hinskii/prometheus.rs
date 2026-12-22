@@ -133,6 +133,15 @@ impl PendingLabels {
         self.series.len() - 1
     }
 
+    /// Removes all stored series while retaining allocated buffer capacities.
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.labels.clear();
+        self.hot.clear();
+        self.series.clear();
+        self.scratch.clear();
+    }
+
     /// Returns the number of series.
     pub(crate) fn len(&self) -> usize {
         self.series.len()
