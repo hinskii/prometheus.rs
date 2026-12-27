@@ -39,8 +39,10 @@ use crate::{
 
 /// Prefix of the temporary sibling files that [`write_vortex_file`] creates and renames into place.
 ///
-/// A crash between creating one and renaming it leaves it behind. Callers that own the directory
-/// can remove files with this prefix on startup.
+/// A crash between creating one and renaming it leaves it behind. Callers can remove files with
+/// this prefix on startup only if no other process writes to the same directory, such as an old
+/// and a new process during a rolling restart: the prefix does not tell whose file it is, and
+/// removing one that is still being written makes that write fail.
 pub const TEMP_FILE_PREFIX: &str = ".prom-vortex.tmp.";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

@@ -17,8 +17,10 @@
 //! cannot be added to existing rows. Commits therefore go to a log with one column each for
 //! series, timestamps, and values, and the table only groups them into rows when it builds a batch.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
@@ -232,6 +234,41 @@ pub(crate) struct Inner {
     /// Held while evicting, so that one eviction cannot free the series that another is still
     /// retiring before that one starts its epoch.
     evicting: Mutex<()>,
+    /// Set by every call to [`Inner::evict_idle`], so that the eviction that holds `evicting` runs
+    /// once more for the calls that found it taken.
+    evict_requested: AtomicBool,
+    /// Runs in the eviction that holds `evicting`, after each pass.
+    #[cfg(test)]
+    after_evict_pass: EvictHook,
+    /// Runs while an eviction scan has released the registry between two parts.
+    #[cfg(test)]
+    between_scan_parts: EvictHook,
+}
+
+/// Lets tests change a table while an eviction runs.
+#[cfg(test)]
+#[derive(Default)]
+struct EvictHook(Mutex<Option<Box<dyn FnMut() + Send>>>);
+
+#[cfg(test)]
+impl EvictHook {
+    fn set(&self, hook: impl FnMut() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn run(&self) {
+        let mut hook = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hook) = hook.as_mut() {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for EvictHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EvictHook")
+    }
 }
 
 impl MemTable {
@@ -269,6 +306,11 @@ impl MemTable {
             log: Mutex::new(Log::new(max_table_segments * SEGMENT_LEN, first_table)),
             build,
             evicting: Mutex::new(()),
+            evict_requested: AtomicBool::new(false),
+            #[cfg(test)]
+            after_evict_pass: EvictHook::default(),
+            #[cfg(test)]
+            between_scan_parts: EvictHook::default(),
         };
         Self {
             inner: Arc::new(inner),
@@ -360,8 +402,9 @@ impl MemTable {
     /// Returns an id that is higher than that of every table sealed so far, see
     /// [`SealedTable::id`](crate::SealedTable::id).
     ///
-    /// Read it right after [`rotate`](Self::rotate) to flush only the tables sealed until then,
-    /// while writers keep sealing new ones.
+    /// Read it right after [`rotate`](Self::rotate) to flush at least the tables sealed until then,
+    /// while writers keep sealing new ones. A commit can fill and seal another table between the
+    /// two calls, and the id then covers that table as well.
     pub fn next_sealed_id(&self) -> u64 {
         self.inner.log().active_id()
     }
@@ -401,8 +444,8 @@ impl MemTable {
     /// samples are not flushed, so call this, or [`rotate`](Self::rotate), to evict their series.
     ///
     /// This scans all series, releasing the registry lock in between, so it can take milliseconds
-    /// for millions of series; keep it off async workers. Does nothing while another eviction of
-    /// this table runs.
+    /// for millions of series; keep it off async workers. While another eviction of this table runs,
+    /// this returns at once and that eviction runs once more when it is done.
     pub fn evict_idle(&self) {
         self.inner.evict_idle();
     }
@@ -460,12 +503,41 @@ impl Inner {
     /// Slots are scanned [`EVICT_SCAN_SLOTS`] at a time, releasing the registry lock in between, so
     /// that a table with millions of series does not block its writers for the whole scan. Appenders
     /// may already stage samples between retiring and the new epoch, so the epoch protocol does not
-    /// depend on holding the lock throughout. If another eviction is running, this does nothing.
+    /// depend on holding the lock throughout.
+    ///
+    /// If another eviction is running, this returns at once and that one runs again when it is done,
+    /// because a flush that just finished may be what lets it free the retired series.
     fn evict_idle(&self) {
-        let Ok(_evicting) = self.evicting.try_lock() else {
-            return;
-        };
-        let flushed_until_ms = {
+        self.evict_requested.store(true, Ordering::Relaxed);
+        loop {
+            // With the fence after the unlock below, either this call takes the lock, or the holder
+            // sees the request after it unlocks.
+            fence(Ordering::SeqCst);
+            let evicting = match self.evicting.try_lock() {
+                Ok(evicting) => evicting,
+                // Eviction keeps the registry consistent between its steps, so go on after a panic,
+                // like the other locks of this table.
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            // Another call may have served this request already.
+            if !self.evict_requested.swap(false, Ordering::Relaxed) {
+                return;
+            }
+            self.evict_idle_once();
+            #[cfg(test)]
+            self.after_evict_pass.run();
+            drop(evicting);
+            fence(Ordering::SeqCst);
+            if !self.evict_requested.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+    }
+
+    /// One pass of [`evict_idle`](Self::evict_idle), while holding `evicting`.
+    fn evict_idle_once(&self) {
+        let (flushed_until_ms, num_slots) = {
             let mut registry = self.registry_mut();
             let (old_samples_gone, flushed_until_ms) = {
                 let log = self.log();
@@ -477,9 +549,11 @@ impl Inner {
                 }
                 registry.free_retired();
             }
-            flushed_until_ms
+            (flushed_until_ms, registry.num_slots())
         };
-        // Only flushed samples count as use so far, so measure idle time up to the last flush.
+        // Only flushed samples count as use so far, so measure idle time up to the last flush. Stop at
+        // the slots that existed when the scan started: writers may add slots faster than it scans,
+        // and those were just used.
         let mut next = 0;
         loop {
             let mut registry = self.registry_mut();
@@ -489,8 +563,10 @@ impl Inner {
                 flushed_until_ms,
                 self.series_idle_timeout,
             );
-            if next < registry.num_slots() {
+            if next < num_slots {
                 drop(registry);
+                #[cfg(test)]
+                self.between_scan_parts.run();
                 // Let writers that wait for the lock take it before the next part.
                 std::thread::yield_now();
                 continue;
@@ -560,7 +636,8 @@ impl Inner {
 pub struct PartialAppend {
     /// Samples staged.
     pub samples: usize,
-    /// Series left out because they did not fit in [`Limits::max_series_bytes`].
+    /// Rows left out because their series did not fit in [`Limits::max_series_bytes`]. A series
+    /// that appears in several rows counts once for each.
     pub rejected_series: usize,
     /// Samples of those series.
     pub rejected_samples: usize,
@@ -824,7 +901,6 @@ impl Drop for Appender<'_> {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::atomic::AtomicBool;
     use std::thread;
 
     use arrow_array::cast::AsArray;
@@ -1445,6 +1521,68 @@ mod tests {
         }
         // Only the 8 bytes of state per slot of the peak are left.
         assert_eq!(table.series_bytes(), 8 * ids.len());
+    }
+
+    #[test]
+    fn eviction_goes_on_after_a_panic_during_one() {
+        let mut table = table(EVICT_AT_ONCE);
+        thread::scope(|s| {
+            let poisoner = s.spawn(|| {
+                let _evicting = table.inner.evicting.lock().unwrap();
+                panic!("panic while evicting");
+            });
+            assert!(poisoner.join().is_err());
+        });
+        assert!(table.inner.evicting.is_poisoned());
+        table.register("a", []).unwrap();
+        table.rotate();
+        assert!(table.is_unused());
+    }
+
+    /// A flush finishes while another eviction runs, after that one kept the retired series because
+    /// the flushed table still held samples from before its epoch. The running eviction has to free
+    /// them, because the flush did not.
+    #[test]
+    fn eviction_runs_again_for_a_flush_that_found_it_running() {
+        let mut table = table(EVICT_AT_ONCE);
+        let up = table.register("up", []).unwrap();
+        commit(&table, &[(up, 1, 1.0)]);
+        assert!(table.seal());
+        let sealed = table.next_flush().unwrap();
+        // Retires `up`, but cannot free it while `sealed` holds its sample.
+        let mut sealed = Some(sealed);
+        let finish = move || sealed.take().into_iter().for_each(SealedTable::finish);
+        table.inner.after_evict_pass.set(finish);
+        table.evict_idle();
+        assert!(table.is_unused(), "retired series were not freed");
+    }
+
+    /// Writers add more slots between two parts of a scan than one part covers. The scan still ends,
+    /// at the slots it started with.
+    #[test]
+    fn eviction_stops_at_the_slots_it_started_with() {
+        let table = table(EVICT_AT_ONCE);
+        let register = |inner: &Inner, id: usize| {
+            let id = id.to_string();
+            inner.register("up", [("id", id.as_str())]).unwrap();
+        };
+        (0..2 * EVICT_SCAN_SLOTS).for_each(|id| register(&table.inner, id));
+        let inner = Arc::downgrade(&table.inner);
+        let parts = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&parts);
+        let mut next_id = 2 * EVICT_SCAN_SLOTS;
+        table.inner.between_scan_parts.set(move || {
+            // Stop adding at some point, so that a scan that follows the new slots ends too.
+            if counted.fetch_add(1, Ordering::Relaxed) < 100 {
+                let inner = inner.upgrade().unwrap();
+                for _ in 0..2 * EVICT_SCAN_SLOTS {
+                    register(&inner, next_id);
+                    next_id += 1;
+                }
+            }
+        });
+        table.evict_idle();
+        assert_eq!(parts.load(Ordering::Relaxed), 1, "scanned the new slots");
     }
 
     #[test]

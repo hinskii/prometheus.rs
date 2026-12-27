@@ -176,6 +176,9 @@ where
 /// so this returns `None` for [`Compression::Zstd`]. It also returns `None` for a malformed Snappy
 /// header, and for one that declares more than any Snappy block of this size can expand to, both of
 /// which decoding rejects before it allocates.
+///
+/// The size can still exceed the decoded limit, which decoding rejects as well, so cap it at that
+/// limit before reserving memory for it.
 #[must_use]
 pub fn decoded_len_hint(encoding: Compression, compressed: &[u8]) -> Option<usize> {
     match encoding {

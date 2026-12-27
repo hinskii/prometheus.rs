@@ -204,6 +204,9 @@ impl Tenants {
     }
 
     /// Returns the memory used by the series of all tenants, which only eviction frees.
+    ///
+    /// This is the difference of two counters read one after the other, so while samples are
+    /// reserved or freed it can be off by what changed in between.
     pub fn series_bytes(&self) -> usize {
         self.total_bytes().saturating_sub(self.sample_bytes())
     }
