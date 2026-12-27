@@ -21,12 +21,12 @@ This is an early skeleton and folder layout may evolve as crates land.
 
 | Path | Scope |
 | :--- | :--- |
-| [`crates/ingest`](./crates/ingest) | `prometheus-ingest` crate: direct-to-Arrow ingestion decoders (Remote Write 2.0). |
+| [`crates/ingest`](./crates/ingest) | `prometheus-ingest` crate: direct-to-Arrow ingestion decoders (Remote Write 2.0, OTAP). |
 | [`crates/schema`](./crates/schema) | `prometheus-schema` canonical columnar Arrow data model (`chunk_hot_variant_v1`). |
 | [`crates/storage`](./crates/storage) | `prometheus-storage` crate with `MemTable`, an in-memory columnar table with atomic commits, hard memory limits, and tenants. No persistent storage yet. |
-| [`crates/vortex`](./crates/vortex) | `prometheus-vortex` local `.vortex` columnar writer and reader. |
+| [`crates/vortex`](./crates/vortex) | `prometheus-vortex` local `.vortex` writer/reader and `promql-rs` `SeriesSource`. |
 | [`monolith`](./monolith) | Single-node Prometheus binary, `prometheus-monolith`. Currently serves PromQL instant queries via [promql-rs](https://github.com/prometheus-community/promql-rs) over a fake in-memory store. |
-| [`distributed`](./distributed) | Opt-in horizontally scalable components such as ingester, querier, compactor, and ruler (placeholder). |
+| [`distributed`](./distributed) | Opt-in horizontally scalable components and the `prometheus-distributed` binary (`distributed/cli`). Currently includes `router` plus placeholder `ingest`, `query`, and `compact` commands. |
 | [`testdata`](./testdata) | Shared test fixtures and reference data (placeholder). |
 | [`scripts`](./scripts) | Repository checks, including dependency direction enforcement (`check-deps.sh`). |
 
@@ -45,7 +45,7 @@ mise run test
 
 The tasks in [`mise.toml`](mise.toml) compile through [mbx](https://mr-boxington.jdx.dev/), which caches compiler outputs across checkouts. Plain Cargo remains supported, but does not use mbx's shared cache.
 
-Use `mise tasks` to list tasks. `mise run fmt-check`, `mise run lint`, `mise run lint-no-default`, `mise run build`, `mise run test`, `mise run test-no-default`, and `mise run check-deps` run the corresponding CI checks, and `mise run ci` runs all of them in CI order; `mise run fmt` formats in place. Extra arguments are forwarded to Cargo, and mise consumes the first `--`, so test-binary and benchmark flags need two separators:
+Use `mise tasks` to list tasks. `mise run fmt-check`, `mise run lint`, `mise run lint-no-default`, `mise run build`, `mise run doc`, `mise run doc-no-default`, `mise run test`, `mise run test-no-default`, and `mise run check-deps` run the corresponding CI checks, and `mise run ci` runs all of them in CI order; `mise run fmt` formats in place. Extra arguments are forwarded to Cargo, and mise consumes the first `--`, so test-binary and benchmark flags need two separators:
 
 ```sh
 mise run test -p prometheus-storage

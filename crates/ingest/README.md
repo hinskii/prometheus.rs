@@ -1,8 +1,12 @@
 # prometheus-ingest
 
-Direct-to-Arrow ingestion decoders for Prometheus.rs.
+Direct-to-Arrow ingestion decoders for Prometheus.rs (Remote Write 2.0 and OTAP).
 
-Decodes wire metric payloads (Remote Write `2.0-rc.7`, and OTAP in #21) directly into canonical `prometheus-schema` (`chunk_hot_variant_v1`) Apache Arrow `RecordBatch`es without depending on `distributed/`, `vortex`, `datafusion`, or cloud object-store SDKs.
+Decodes wire metric payloads (Remote Write `2.0-rc.7` and OTAP) directly into canonical `prometheus-schema` (`chunk_hot_variant_v1`) Apache Arrow `RecordBatch`es without depending on `distributed/`, `vortex`, `datafusion`, or cloud object-store SDKs.
+
+## Features
+
+- `flight` (optional): enables `OtapFlightService` (streaming OTAP batches into `OtapBatchSink`) and `IngestFlightService` (Prometheus `IngestAPI` over Arrow Flight `do_put`, streaming `chunk_hot_variant_v1` `IngestRequest`s into `IngestSink`).
 
 ## Remote Write 2.0 version
 
@@ -17,4 +21,6 @@ Decodes wire metric payloads (Remote Write `2.0-rc.7`, and OTAP in #21) directly
 ```sh
 mise run test -p prometheus-ingest
 mise run bench -p prometheus-ingest --bench rw2_decode -- -- -benchtime 200ms -count 6
+mise run bench -p prometheus-ingest --bench otap_ingest -- -- -benchtime 200ms -count 6
+mise run bench -p prometheus-ingest --bench ingest_api -- -- -bench '^IngestApi' -benchtime 500ms -count 6 -cpu 2 -benchmem
 ```

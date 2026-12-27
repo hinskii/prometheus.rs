@@ -18,6 +18,11 @@
 
 mod decompress;
 mod error;
+#[cfg(feature = "flight")]
+mod ingest_api;
+mod otap;
+#[cfg(feature = "flight")]
+mod otap_flight;
 mod rw2;
 mod schema;
 mod wire;
@@ -27,6 +32,25 @@ pub use decompress::{
     RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,
 };
 pub use error::IngestError;
+#[cfg(feature = "flight")]
+pub use ingest_api::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL, DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+    DEFAULT_MAX_INGEST_BATCH_BYTES, DEFAULT_REQUEST_TIMEOUT, DEFAULT_TENANT_ID, INGEST_API_PATH,
+    IngestFlightService, IngestRequest, IngestSink, TENANT_HEADER, compact_record_batch,
+    connect_ingest_client, count_batch_samples, decode_ingest_flight_data,
+    encode_ingest_flight_data, send_ingest_batch, send_ingest_batch_with_timeout,
+};
+pub use otap::{
+    DATA_POINT_FLAG_NO_RECORDED_VALUE, DEFAULT_MAX_OTAP_LABELS_PER_SERIES,
+    DEFAULT_MAX_OTAP_SAMPLES_PER_BATCH, DEFAULT_MAX_OTAP_TOTAL_LABELS_PER_BATCH, OtapConfig,
+    OtapMetricBatch, OtapNormalizer, OtapPayloadType,
+};
+#[cfg(feature = "flight")]
+pub use otap_flight::{
+    OTAP_FLUSH_APP_METADATA, OTAP_PAYLOAD_TYPE_METADATA_KEY, OtapBatchSink, OtapFlightService,
+    OtapFlightStreamDecoder, OtapFlightStreamEncoder, decode_otap_flight_data,
+    encode_otap_flight_data,
+};
 pub use prometheus_schema::{FileMeta, PromBatch, SchemaConfig};
 pub use rw2::{
     DEFAULT_MAX_EXPANDED_LABEL_BYTES, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS,
