@@ -498,8 +498,8 @@ async fn bodies_of_many_frames_are_put_together() {
     assert_eq!(common::read_part(&parts[0]).await.1, 2_000);
 }
 
-/// Sends the headers of a write whose body never arrives, and waits until the ingester has
-/// reserved memory for it.
+/// Sends the headers of a write and all but the last byte of its body, and waits until the
+/// ingester has reserved memory for all of it.
 async fn start_slow_write(
     addr: std::net::SocketAddr,
     ingester: &Ingester,
@@ -514,13 +514,17 @@ async fn start_slow_write(
          {content_length}\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+        .write_all(&vec![0; content_length - 1])
+        .await
+        .unwrap();
     for _ in 0..1_000 {
-        if ingester.request_bytes() > before {
+        if ingester.request_bytes() >= before + content_length {
             return stream;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    panic!("the slow write never reserved memory");
+    panic!("the slow write never reserved its memory");
 }
 
 async fn read_status(stream: &mut TcpStream) -> String {
@@ -584,6 +588,35 @@ async fn slow_bodies_time_out_and_do_not_block_other_tenants() {
     assert_eq!(ingester.request_bytes(), 0);
     let (status, _) = send(&app, small_write("slow")).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bodies_reserve_memory_only_as_it_arrives() {
+    let dir = TempDir::new("http-trickle");
+    let (state, ingester) = setup(&dir, tight_requests);
+    let addr = serve(Arc::clone(&state)).await;
+    let app = router(state);
+
+    // Clients that declare the most their tenant may hold but send nothing hold nothing.
+    let mut idle = Vec::new();
+    for _ in 0..4 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /api/v1/write HTTP/1.1\r\nHost: ingester\r\nContent-Type: {RW2_CONTENT_TYPE}\r\n\
+             Content-Encoding: snappy\r\n{TENANT_HEADER}: idle\r\nContent-Length: {}\r\n\r\n",
+            REQUEST_BYTES / 2
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&[0; 100]).await.unwrap();
+        idle.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(ingester.request_bytes() <= 4 * (64 << 10));
+    for tenant in ["idle", "team-a"] {
+        let (status, _) = send(&app, small_write(tenant)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{tenant}");
+    }
+    drop(idle);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
