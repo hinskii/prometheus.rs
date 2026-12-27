@@ -53,6 +53,11 @@ use crate::error::{GRPC_PAYLOAD_LIMIT_HEADER, IngestError};
 /// `FlightDescriptor::path[0]` marker identifying Prometheus `IngestAPI` v1 streams.
 pub const INGEST_API_PATH: &str = "prometheus.ingest.v1";
 
+/// gRPC metadata key of an error status that ends an `IngestAPI` `do_put` stream after part of
+/// a batch was written, such as when some of its series were over a limit: the number of samples
+/// of that batch that were written, in decimal. Batches acknowledged before it are not included.
+pub const WRITTEN_SAMPLES_HEADER: &str = "x-prometheus-written-samples";
+
 /// Fallback tenant identifier used when neither descriptor path nor request metadata supplies one.
 pub const DEFAULT_TENANT_ID: &str = "anonymous";
 
@@ -429,6 +434,13 @@ impl IngestStreamDecoder {
     #[must_use]
     pub const fn max_batch_bytes(&self) -> usize {
         self.max_batch_bytes
+    }
+
+    /// Returns the tenant of the stream once its first schema frame was decoded, and `None`
+    /// before. All batches of the stream belong to it.
+    #[must_use]
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.active_tenant.as_deref()
     }
 
     fn with_schema(

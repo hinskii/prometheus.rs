@@ -382,9 +382,13 @@ impl Ingester {
     /// they are committed, and an invalid batch fails with a storage error that
     /// [`Error::http_status_code`] maps to 400.
     ///
-    /// It commits all samples or none with the same exception, fails in the same cases, and like
-    /// it takes no request memory and no decode slot. It copies the samples on the calling
-    /// thread, so async callers should run it with [`tokio::task::spawn_blocking`].
+    /// Like [`push_rw2`](Self::push_rw2), it commits all samples of the batch or none, with one
+    /// exception: new series that do not fit in the tenant's series memory are left out, the
+    /// samples of the other series are committed, and it fails with [`Error::SeriesLimit`], whose
+    /// [`written`](Error::written) count says how many were. It also fails before committing in
+    /// the same cases as [`push_rw2`](Self::push_rw2), and takes no request memory and no decode
+    /// slot either. It copies the samples on the calling thread, so async callers should run it
+    /// with [`tokio::task::spawn_blocking`].
     pub fn push_chunk_batch(&self, tenant_id: &str, batch: &RecordBatch) -> Result<u64> {
         validate_tenant_id(tenant_id)?;
         self.room(tenant_id, true)?;
