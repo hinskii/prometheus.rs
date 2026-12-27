@@ -205,11 +205,13 @@ impl LocalParts {
         };
         let found = parts.scan(true)?;
         // Parts written by a version without the high-water mark, or one that lost it, still count.
-        let after_found = match found.iter().map(|p| p.seq).max() {
+        // `found` is sorted by tenant first, so the highest seq may be in any tenant.
+        let after_found = match found.iter().max_by_key(|p| p.seq) {
             None => 0,
-            Some(max) => max.checked_add(1).ok_or_else(|| {
-                Error::UnexpectedFile(found.last().map(|p| p.path.clone()).unwrap_or_default())
-            })?,
+            Some(max) => max
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| Error::UnexpectedFile(max.path.clone()))?,
         };
         let next = read_seq_file(&data_dir.join(SEQ_FILE))?.max(after_found);
         let bytes = found.iter().map(|p| p.size_bytes).sum();
@@ -581,6 +583,26 @@ mod tests {
             LocalParts::open(&dir),
             Err(Error::UnexpectedFile(_))
         ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exhausted_sequence_numbers_name_the_highest_part() {
+        let dir =
+            std::env::temp_dir().join(format!("prom-ingester-seq-max-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        drop(LocalParts::open(&dir).unwrap());
+        // Listed by tenant first, so the highest part is not the last one found.
+        let highest = dir.join(PARTS_DIR).join("a").join(part_file_name(u64::MAX));
+        for (tenant, seq) in [("a", u64::MAX), ("b", 1)] {
+            let tenant_dir = dir.join(PARTS_DIR).join(tenant);
+            fs::create_dir_all(&tenant_dir).unwrap();
+            fs::write(tenant_dir.join(part_file_name(seq)), b"part").unwrap();
+        }
+        match LocalParts::open(&dir) {
+            Err(Error::UnexpectedFile(path)) => assert_eq!(path, highest),
+            other => panic!("{other:?}"),
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
