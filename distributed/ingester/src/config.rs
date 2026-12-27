@@ -43,6 +43,10 @@ pub struct IngesterConfig {
     /// quarter stays with the tenants below their share.
     pub limits: TenantLimits,
     /// Limits of specific tenants, in place of [`TenantLimits::per_tenant`].
+    ///
+    /// Their [`Limits::max_table_samples`] must not exceed that of
+    /// [`per_tenant`](TenantLimits::per_tenant), which sets the memory kept for building parts,
+    /// see [`build_bytes`](Self::build_bytes).
     pub tenant_limits: BTreeMap<String, Limits>,
     /// How often committed samples are cut into a local part. Samples that are acknowledged but
     /// not yet cut are lost on a crash.
@@ -193,7 +197,9 @@ impl IngesterConfig {
     }
 
     /// Memory building one part is expected to use: [`BUILD_BYTES_PER_SAMPLE`] for each of the
-    /// [`Limits::max_table_samples`] of a table.
+    /// [`Limits::max_table_samples`] of a table. [`validate`](Self::validate) rejects
+    /// [`tenant_limits`](Self::tenant_limits) with larger tables than
+    /// [`per_tenant`](TenantLimits::per_tenant), so this covers every tenant.
     #[must_use]
     pub fn build_bytes(&self) -> usize {
         self.limits
@@ -322,6 +328,18 @@ impl IngesterConfig {
                 return Err(Error::InvalidConfig(format!(
                     "the samples and series of {} must each be allowed more than zero bytes",
                     tenant()
+                )));
+            }
+            // `build_bytes` keeps memory for tables of `per_tenant`'s size only.
+            if tenant_id.is_some()
+                && limits.max_table_samples > self.limits.per_tenant.max_table_samples
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "the tables of {} may hold {} samples, more than the {} samples of one \
+                     tenant that memory for writing parts is kept for",
+                    tenant(),
+                    limits.max_table_samples,
+                    self.limits.per_tenant.max_table_samples
                 )));
             }
             if limits.max_series_bytes > MAX_TENANT_SERIES_BYTES {
@@ -457,6 +475,11 @@ mod tests {
         zero_override
             .tenant_limits
             .insert("small".to_owned(), Limits::new(0, 1 << 20, 1 << 20));
+        let mut override_over_tables = IngesterConfig::new("data");
+        let big_tables = override_over_tables.limits.per_tenant.max_table_samples * 4;
+        override_over_tables
+            .tenant_limits
+            .insert("big".to_owned(), Limits::new(1 << 20, big_tables, 1 << 20));
         let mut too_many_series = IngesterConfig::new("data");
         too_many_series.limits.max_total_bytes = 4 << 30;
         too_many_series.limits.per_tenant.max_series_bytes = MAX_TENANT_SERIES_BYTES + 1;
@@ -484,6 +507,7 @@ mod tests {
             (zero_samples, "of one tenant must each be allowed"),
             (zero_series, "of one tenant must each be allowed"),
             (zero_override, "of \"small\" must each be allowed"),
+            (override_over_tables, "the tables of \"big\" may hold"),
             (too_many_series, "whose labels fit in one part"),
         ] {
             match config.validate() {

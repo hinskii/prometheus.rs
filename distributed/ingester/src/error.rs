@@ -143,9 +143,11 @@ impl Error {
             Self::Ingest(e) => e.http_status_code(),
             Self::LocalPartsFull { .. } => 429,
             Self::Storage(e) => match e {
-                S::SamplesFull | S::TotalFull | S::TooManyTenants | S::LimitExceeded(_) => 429,
-                // One request has more samples than a table can hold, so retrying cannot help.
-                S::AppenderFull => 413,
+                S::SamplesFull | S::TotalFull | S::TooManyTenants => 429,
+                // One request has more samples than a table can hold, or a label set larger than
+                // 4 GiB, so retrying cannot help. Running out of series references needs about
+                // 4 billion series, which no tenant's series memory holds.
+                S::AppenderFull | S::LimitExceeded(_) => 413,
                 S::SeriesFull
                 | S::EmptyMetricName
                 | S::InvalidBatch(_)
@@ -218,6 +220,7 @@ mod tests {
             (Error::Storage(S::TotalFull), 429),
             (Error::Storage(S::TooManyTenants), 429),
             (Error::Storage(S::AppenderFull), 413),
+            (Error::Storage(S::LimitExceeded("label set size")), 413),
             (Error::Storage(S::InvalidBatch("x".into())), 400),
             (Error::Storage(S::UnknownSeries), 500),
             (Error::Io(std::io::Error::other("x")), 500),
