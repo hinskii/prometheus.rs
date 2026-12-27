@@ -22,8 +22,8 @@ use jiff::civil::DateTime;
 use promql_engine::series::{self, Series};
 use promql_engine::{Engine, EngineError, InstantResult, SeriesSource};
 
-// Go's `MinTime` and `MaxTime`. Clients send them as an open-ended start or end,
-// and their years don't fit RFC 3339.
+// Go's `MinTime` and `MaxTime`. Go accepts these two strings even though their years
+// don't fit RFC 3339.
 const MIN_TIME: &str = "-292273086-05-16T16:47:06Z";
 const MIN_TIME_MS: i64 = (i64::MIN / 1000 + 62_135_596_801) * 1000;
 const MAX_TIME: &str = "292277025-08-18T07:12:54.999999999Z";
@@ -220,11 +220,12 @@ fn error(status: StatusCode, error_type: &str, message: &str) -> ApiResponse {
 }
 
 /// Parse an evaluation time the way Go's `parseTime` does: float Unix
-/// seconds rounded to the millisecond, or RFC 3339.
+/// seconds rounded to the millisecond, RFC 3339, or Go's formatted `MinTime`
+/// and `MaxTime`.
 ///
 /// # Errors
 ///
-/// If `s` is neither, or is out of range.
+/// If `s` is none of these, or is out of range.
 pub fn parse_time(s: &str) -> Result<i64, String> {
     let invalid = || format!("cannot parse {s:?} to a valid timestamp");
     if let Ok(t) = s.parse::<f64>() {
