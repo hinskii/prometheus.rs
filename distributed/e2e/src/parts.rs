@@ -17,10 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
-use arrow_array::types::TimestampMillisecondType;
+use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
 use arrow_schema::SchemaRef;
 use prometheus_schema::{
-    COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, ColumnBounds, FileMeta,
+    COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID, ColumnBounds, FileMeta,
     LAYOUT_CHUNK_HOT_VARIANT_V1, SCHEMA_VERSION, SchemaConfig, hot_variant_schema,
 };
 use prometheus_vortex::{
@@ -30,7 +30,7 @@ use prometheus_vortex::{
 use promql_engine::{Engine, InstantResult, RangeQuery, series};
 
 use crate::Result;
-use crate::write::{Labels, Series};
+use crate::write::{Labels, SampleBits, Series};
 
 /// One `.vortex` part, copied out of an ingester container.
 #[derive(Clone)]
@@ -39,6 +39,7 @@ struct Part {
     path: String,
     bytes: ByteBuffer,
     meta: FileMeta,
+    sample_bits: SampleBits,
 }
 
 /// Parts that ingesters cut, held in memory and queried with PromQL.
@@ -73,11 +74,13 @@ impl Parts {
                 .await
                 .map_err(|err| format!("reading {path}: {err}"))?;
             let meta = file_meta(&schema, &batches);
+            let sample_bits = sample_bits(&batches);
             parts.push(Part {
                 tenant,
                 path,
                 bytes,
                 meta,
+                sample_bits,
             });
         }
         parts.sort_by(|a, b| a.path.cmp(&b.path));
@@ -142,7 +145,27 @@ impl Parts {
         self.parts.iter().map(|p| p.meta.row_count).sum()
     }
 
-    /// Every series in the parts with all of its samples, sorted by labels.
+    /// Every sample in the parts, read straight from their rows rather than through PromQL.
+    ///
+    /// Unlike [`Self::raw_series`], this keeps every stored sample: duplicates that PromQL would
+    /// merge, and stale markers that range selectors drop. Compare it with
+    /// [`write::sample_bits`](crate::write::sample_bits) of what was written to show that every
+    /// sample was stored exactly once, with the same value bits.
+    pub fn sample_bits(&self) -> SampleBits {
+        let mut out = SampleBits::new();
+        for part in &self.parts {
+            for (series_id, samples) in &part.sample_bits {
+                out.entry(*series_id).or_default().extend(samples);
+            }
+        }
+        for samples in out.values_mut() {
+            samples.sort_unstable();
+        }
+        out
+    }
+
+    /// Every series in the parts with all of its samples, sorted by labels, as PromQL reads
+    /// them: stale markers are left out, as range selectors do. See [`Self::sample_bits`].
     pub async fn raw_series(&self) -> Result<Vec<Series>> {
         self.select(r#"{__name__=~".+"}"#).await
     }
@@ -271,6 +294,30 @@ fn file_meta(schema: &SchemaRef, batches: &[RecordBatch]) -> FileMeta {
         (meta.min_ts, meta.max_ts) = (0, 0);
     }
     meta
+}
+
+/// The samples of the rows of `batches` by `series_id`, in row order.
+fn sample_bits(batches: &[RecordBatch]) -> SampleBits {
+    let mut out = SampleBits::new();
+    for batch in batches {
+        let ids = batch[COL_SERIES_ID].as_primitive::<UInt64Type>();
+        let samples = batch[COL_SAMPLES].as_list::<i32>();
+        for row in 0..batch.num_rows() {
+            let row_samples = samples.value(row);
+            let row_samples = row_samples.as_struct();
+            let ts = row_samples
+                .column(0)
+                .as_primitive::<TimestampMillisecondType>();
+            let values = row_samples.column(1).as_primitive::<Float64Type>();
+            out.entry(ids.value(row)).or_default().extend(
+                ts.values()
+                    .iter()
+                    .zip(values.values().iter())
+                    .map(|(&t, v)| (t, v.to_bits())),
+            );
+        }
+    }
+    out
 }
 
 fn to_series(batches: &[RecordBatch]) -> Result<Vec<Series>> {

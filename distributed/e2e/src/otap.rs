@@ -27,6 +27,7 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Endpoint;
 
 use crate::Result;
+use crate::cluster::REQUEST_TIMEOUT;
 use crate::write::Series;
 
 /// OTAP `AttributeValueType` of string attributes.
@@ -140,6 +141,8 @@ fn batch<const N: usize>(columns: [(Field, ArrayRef); N]) -> Result<RecordBatch>
 /// the samples the first acknowledgement says were written.
 pub async fn send(endpoint: &str, tenant: Option<&str>, batch: &OtapMetricBatch) -> Result<u64> {
     let channel = Endpoint::from_shared(endpoint.to_owned())?
+        .connect_timeout(REQUEST_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
         .connect()
         .await?;
     let mut client = FlightServiceClient::new(channel);

@@ -19,9 +19,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use prometheus_e2e::write::{Encoding, Series, WriteRequest, merged};
+use std::time::Duration;
+
+use futures_util::future::try_join_all;
+use prometheus_e2e::wait::eventually;
+use prometheus_e2e::write::{Encoding, Series, WriteRequest, merged, sample_bits};
 use prometheus_e2e::{Cluster, Parts, Result, otap};
 use prometheus_ingest::DEFAULT_TENANT_ID;
+use prometheus_schema::STALE_NAN;
 
 const STEP_MS: i64 = 15_000;
 
@@ -96,8 +101,10 @@ async fn remote_write_through_the_router_reads_back_exactly() -> Result<()> {
     let total = (first.sample_count() + second.sample_count()) as u64;
     let parts = cluster.wait_for_samples(DEFAULT_TENANT_ID, total).await?;
 
-    // Raw samples: every series with every sample, nothing else.
-    let expected = merged(first.series().iter().chain(second.series()));
+    // Raw samples: every series with every sample, nothing else, each stored once.
+    let written = first.series().iter().chain(second.series());
+    assert_eq!(parts.sample_bits(), sample_bits(written.clone()));
+    let expected = merged(written);
     assert_eq!(parts.raw_series().await?, expected);
     assert!(
         parts.row_count() > expected.len() as u64,
@@ -316,6 +323,7 @@ async fn otap_over_flight_reads_back_like_remote_write() -> Result<()> {
         .await?;
     assert_eq!(written, 9);
     let parts = cluster.wait_for_samples("team-otap", written).await?;
+    assert_eq!(parts.sample_bits(), sample_bits(&series));
     assert_eq!(parts.raw_series().await?, merged(&series));
 
     let rooms = parts
@@ -348,9 +356,165 @@ async fn router_and_direct_writes_to_an_ingester_end_up_together() -> Result<()>
 
     let total = (via_router.sample_count() + direct.sample_count()) as u64;
     let parts = cluster.wait_for_samples("team-a", total).await?;
+    let written = via_router.series().iter().chain(direct.series());
+    assert_eq!(parts.sample_bits(), sample_bits(written.clone()));
+    assert_eq!(parts.raw_series().await?, merged(written));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker, run with `mise run e2e`"]
+async fn stale_markers_and_special_values_are_stored_bit_exact() -> Result<()> {
+    let cluster = Cluster::builder().start().await?;
+    let base = base_ms();
+    let series = vec![
+        Series::new("up", [("job", "api")]).samples([
+            (base, 1.0),
+            (base + STEP_MS, STALE_NAN),
+            (base + 2 * STEP_MS, 1.0),
+        ]),
+        Series::new("edge_values", [("job", "api")]).samples([
+            (base, -0.0),
+            (base + STEP_MS, f64::INFINITY),
+            (base + 2 * STEP_MS, f64::NEG_INFINITY),
+            (base + 3 * STEP_MS, f64::MIN_POSITIVE),
+        ]),
+    ];
+    let request = WriteRequest::new(series.clone());
+    cluster
+        .router()
+        .remote_write(&request)
+        .send()
+        .await?
+        .expect_written(request.sample_count())?;
+    let parts = cluster
+        .wait_for_samples(DEFAULT_TENANT_ID, request.sample_count() as u64)
+        .await?;
+
+    // The stale marker keeps its exact bits, and -0.0 is not turned into 0.0.
+    assert_eq!(parts.sample_bits(), sample_bits(&series));
+    // PromQL hides the stale marker from range selectors, as Prometheus does.
+    let up = parts.select("up").await?;
     assert_eq!(
-        parts.raw_series().await?,
-        merged(via_router.series().iter().chain(direct.series()))
+        up[0].sample_pairs(),
+        [(base, 1.0), (base + 2 * STEP_MS, 1.0)]
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker, run with `mise run e2e`"]
+async fn concurrent_writers_racing_cuts_store_every_sample_once() -> Result<()> {
+    // Cuts every 100ms, so that many of them run while requests are being committed.
+    let cluster = Cluster::builder()
+        .ingesters(2)
+        .part_interval(Duration::from_millis(100))
+        .start()
+        .await?;
+    let base = base_ms();
+    const WRITERS: usize = 8;
+    const REQUESTS: i64 = 20;
+    let requests: Vec<Vec<WriteRequest>> = (0..WRITERS)
+        .map(|w| {
+            (0..REQUESTS)
+                .map(|r| {
+                    WriteRequest::new((0..10).map(|i| {
+                        Series::new(
+                            "writes_total",
+                            [("writer", w.to_string()), ("instance", i.to_string())],
+                        )
+                        .sample(base + r * 1_000, (r * 10 + i) as f64)
+                    }))
+                })
+                .collect()
+        })
+        .collect();
+
+    let router = cluster.router();
+    try_join_all(requests.iter().map(|writer| async move {
+        for request in writer {
+            router
+                .remote_write(request)
+                .send()
+                .await?
+                .expect_written(request.sample_count())?;
+        }
+        Result::<()>::Ok(())
+    }))
+    .await?;
+
+    let all: Vec<&Series> = requests.iter().flatten().flat_map(|r| r.series()).collect();
+    let parts = cluster
+        .wait_for_samples(DEFAULT_TENANT_ID, all.len() as u64)
+        .await?;
+    assert_eq!(parts.sample_bits(), sample_bits(all.iter().copied()));
+    assert!(
+        parts.len() > cluster.ingesters().len(),
+        "writes should have spanned several cuts: {parts:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker, run with `mise run e2e`"]
+async fn sigterm_cuts_a_last_part_that_a_restart_finds_again() -> Result<()> {
+    // No cut runs on its own during the test: only shutdown writes parts.
+    let mut cluster = Cluster::builder()
+        .part_interval(Duration::from_secs(3600))
+        .start()
+        .await?;
+    let base = base_ms();
+    let before = WriteRequest::new(counters(&["api"], 3, base, 0..2));
+    cluster
+        .router()
+        .remote_write(&before)
+        .send()
+        .await?
+        .expect_written(before.sample_count())?;
+    assert_eq!(cluster.parts().await?[0].sample_count(), 0);
+
+    let ingester = &mut cluster.ingesters_mut()[0];
+    assert_eq!(
+        ingester.stop().await?,
+        Some(0),
+        "{}",
+        ingester.logs().await?
+    );
+    ingester.start().await?;
+    let logs = ingester.logs().await?;
+    assert!(logs.contains("found 1 local parts"), "{logs}");
+    let parts = cluster
+        .wait_for_samples(DEFAULT_TENANT_ID, before.sample_count() as u64)
+        .await?;
+    assert_eq!(parts.sample_bits(), sample_bits(before.series()));
+
+    // The router reconnects to the restarted ingester, whose address changed.
+    let after = WriteRequest::new(counters(&["api"], 3, base, 2..4));
+    eventually(
+        "a write after the restart",
+        Duration::from_secs(30),
+        || async {
+            let response = cluster.router().remote_write(&after).send().await?;
+            Ok((response.status == 204).then_some(response))
+        },
+    )
+    .await?
+    .expect_written(after.sample_count())?;
+
+    let ingester = &mut cluster.ingesters_mut()[0];
+    assert_eq!(
+        ingester.stop().await?,
+        Some(0),
+        "{}",
+        ingester.logs().await?
+    );
+    ingester.start().await?;
+    let total = (before.sample_count() + after.sample_count()) as u64;
+    let parts = cluster.wait_for_samples(DEFAULT_TENANT_ID, total).await?;
+    assert_eq!(
+        parts.sample_bits(),
+        sample_bits(before.series().iter().chain(after.series()))
+    );
+    assert_eq!(parts.len(), 2, "{parts:?}");
     Ok(())
 }

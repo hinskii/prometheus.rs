@@ -40,6 +40,11 @@ const DATA_DIR: &str = "/data";
 /// Tenant header of the ingester's HTTP API. The router reads `x-scope-orgid` instead.
 const INGESTER_TENANT_HEADER: &str = "X-Prom-Tenant";
 
+/// How long one HTTP request or Flight call may take, so that a hung role fails the test
+/// instead of stalling it.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a stopped ingester may take to drain and cut its last part before it is killed.
+const STOP_TIMEOUT_SECS: i32 = 30;
 /// How long a container may take to report it is ready.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long [`Cluster::wait_for_samples`] waits for parts to be cut.
@@ -104,10 +109,12 @@ impl ClusterBuilder {
         let serial = SERIAL.lock().await;
         let image = distributed_image().await?;
         let network = network_name();
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()?;
 
         let ingesters = try_join_all((0..self.ingesters).map(|i| {
-            Ingester::start(
+            Ingester::launch(
                 image.clone(),
                 &network,
                 format!("ingester-{i}"),
@@ -122,7 +129,7 @@ impl ClusterBuilder {
             .map(|i| format!("http://{}:{FLIGHT_PORT}", i.alias))
             .collect::<Vec<_>>()
             .join(",");
-        let router = Router::start(image, &network, &endpoints, &self.router_args, http).await?;
+        let router = Router::launch(image, &network, &endpoints, &self.router_args, http).await?;
         Ok(Cluster {
             router,
             ingesters,
@@ -167,6 +174,11 @@ impl Cluster {
     /// The ingesters, in the order the router was given them.
     pub fn ingesters(&self) -> &[Ingester] {
         &self.ingesters
+    }
+
+    /// The ingesters, to stop and start them.
+    pub fn ingesters_mut(&mut self) -> &mut [Ingester] {
+        &mut self.ingesters
     }
 
     /// Snapshots the parts of every ingester, in ingester order.
@@ -235,14 +247,24 @@ async fn start_role(
         .with_startup_timeout(READY_TIMEOUT)
         .start()
         .await?;
-    let http_url = host_url(&container, HTTP_PORT).await?;
+    let http_url = wait_ready(&container, alias, http).await?;
+    Ok((container, http_url))
+}
+
+/// Waits until `container` answers `/-/ready` with 200, and returns its HTTP base URL.
+async fn wait_ready(
+    container: &ContainerAsync<GenericImage>,
+    alias: &str,
+    http: &reqwest::Client,
+) -> Result<String> {
+    let http_url = host_url(container, HTTP_PORT).await?;
     let ready = format!("{http_url}/-/ready");
     eventually(&format!("{alias} to be ready"), READY_TIMEOUT, || async {
         let status = http.get(&ready).send().await?.status();
         Ok(status.is_success().then_some(()))
     })
     .await?;
-    Ok((container, http_url))
+    Ok(http_url)
 }
 
 async fn host_url(container: &ContainerAsync<GenericImage>, port: u16) -> Result<String> {
@@ -260,7 +282,7 @@ pub struct Ingester {
 }
 
 impl Ingester {
-    async fn start(
+    async fn launch(
         image: GenericImage,
         network: &str,
         alias: String,
@@ -322,14 +344,28 @@ impl Ingester {
     /// Snapshots the parts the ingester has cut so far, of all tenants.
     pub async fn parts(&self) -> Result<Parts> {
         let parts_dir = format!("{DATA_DIR}/parts");
-        // `find` fails while no tenant has a part yet, which reads as no parts.
+        // `-path` keeps `find` from failing before the first part creates the directory.
         let mut find = self
             .container
             .exec(ExecCommand::new([
-                "find", &parts_dir, "-type", "f", "-name", "*.vortex",
+                "find",
+                DATA_DIR,
+                "-path",
+                &format!("{parts_dir}/*"),
+                "-type",
+                "f",
+                "-name",
+                "*.vortex",
             ]))
             .await?;
         let listing = String::from_utf8(find.stdout_to_vec().await?)?;
+        let errors = String::from_utf8_lossy(&find.stderr_to_vec().await?).into_owned();
+        match find.exit_code().await? {
+            Some(0) => {}
+            code => {
+                return Err(format!("listing parts: find exited with {code:?}: {errors}").into());
+            }
+        }
         let mut files = Vec::new();
         for path in listing.lines() {
             let Some((dir, name)) = path.rsplit_once('/') else {
@@ -352,7 +388,27 @@ impl Ingester {
         Parts::read(files).await
     }
 
-    /// The ingester's log so far.
+    /// Stops the ingester the way Kubernetes does, with `SIGTERM`, and returns its exit code.
+    ///
+    /// The ingester drains in-flight writes and cuts what is in memory into a last part before
+    /// it exits; it is killed if that takes longer than 30s. Its parts stay in the stopped
+    /// container: [`Self::start`] it again to read them.
+    pub async fn stop(&self) -> Result<Option<i64>> {
+        self.container
+            .stop_with_timeout(Some(STOP_TIMEOUT_SECS))
+            .await?;
+        Ok(self.container.exit_code().await?)
+    }
+
+    /// Starts a stopped ingester again on the same data directory, under the same alias, and
+    /// waits until it is ready. Its host port changes, so [`Self::http_url`] does too.
+    pub async fn start(&mut self) -> Result<()> {
+        self.container.start().await?;
+        self.http_url = wait_ready(&self.container, &self.alias, &self.http).await?;
+        Ok(())
+    }
+
+    /// The ingester's log so far, of every run.
     pub async fn logs(&self) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.container.stderr_to_vec().await?).into_owned())
     }
@@ -367,7 +423,7 @@ pub struct Router {
 }
 
 impl Router {
-    async fn start(
+    async fn launch(
         image: GenericImage,
         network: &str,
         endpoints: &str,

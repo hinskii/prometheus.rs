@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use prometheus_ingest::{HEADER_WRITTEN_SAMPLES, RW2_CONTENT_TYPE};
-use prometheus_schema::COL_NAME;
+use prometheus_schema::{COL_NAME, compute_series_id};
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE};
 
 use crate::Result;
@@ -82,6 +82,14 @@ impl Series {
         &self.labels
     }
 
+    /// The canonical `series_id` the router and ingesters store the series under.
+    pub fn series_id(&self) -> u64 {
+        compute_series_id(
+            self.name(),
+            self.labels.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+    }
+
     /// The samples as `(timestamp_ms, value)` pairs, in the order they were added.
     pub fn sample_pairs(&self) -> &[(i64, f64)] {
         &self.samples
@@ -105,6 +113,25 @@ pub fn merged<'a>(series: impl IntoIterator<Item = &'a Series>) -> Vec<Series> {
             Series::from_parts(labels.clone(), samples)
         })
         .collect()
+}
+
+/// Samples by `series_id`, as `(timestamp_ms, value bits)` pairs sorted by timestamp and then
+/// bits. Comparing bits instead of floats tells stale markers and other NaNs apart.
+pub type SampleBits = BTreeMap<u64, Vec<(i64, u64)>>;
+
+/// The [`SampleBits`] of `series`, what [`Parts::sample_bits`](crate::Parts::sample_bits)
+/// returns once all of them are stored exactly once.
+pub fn sample_bits<'a>(series: impl IntoIterator<Item = &'a Series>) -> SampleBits {
+    let mut out = SampleBits::new();
+    for s in series {
+        out.entry(s.series_id())
+            .or_default()
+            .extend(s.samples.iter().map(|&(ts, v)| (ts, v.to_bits())));
+    }
+    for samples in out.values_mut() {
+        samples.sort_unstable();
+    }
+    out
 }
 
 /// An `io.prometheus.write.v2.Request` holding float samples.
@@ -273,7 +300,10 @@ impl<'a> RemoteWrite<'a> {
         if let Some(tenant) = &self.tenant {
             request = request.header(self.tenant_header, tenant);
         }
-        let response = request.send().await?;
+        let response = request
+            .send()
+            .await
+            .map_err(|err| format!("POST {}: {err}", self.url))?;
         let status = response.status().as_u16();
         let samples_written = response
             .headers()
