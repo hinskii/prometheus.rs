@@ -30,7 +30,7 @@ context, which takes several minutes; [cargo-chef](https://github.com/LukeMathWa
 in a layer of their own, so later runs rebuild only the crates that changed. The image links with
 `lld`, so that it builds in a Docker VM with 2GiB of memory.
 
-To run a prebuilt image instead, for example in CI:
+To run a prebuilt image instead, as the `e2e` CI job does:
 
 ```sh
 docker build -f distributed/e2e/Dockerfile -t prometheus-distributed-e2e:ci .
