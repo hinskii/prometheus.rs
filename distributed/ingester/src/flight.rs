@@ -29,20 +29,26 @@
 //! Flight streams share the request memory of HTTP writes,
 //! [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes), and the
 //! per-tenant part of it. Each stream reads one frame at a time, and before it reads one it
-//! reserves the largest frame it accepts,
-//! [`IngesterConfig::flight_batch_bytes`](crate::IngesterConfig::flight_batch_bytes) plus
-//! [`FLIGHT_FRAME_OVERHEAD`]. Once the frame arrived, it keeps twice the frame while decoding it,
-//! then once the frame for the decoded batch until the batch is committed. A frame is committed
-//! on a blocking thread holding one of
+//! reserves enough to read and decode the largest frame it accepts: twice
+//! [`IngesterConfig::flight_batch_bytes`](crate::IngesterConfig::flight_batch_bytes) and
+//! [`FLIGHT_FRAME_OVERHEAD`] together. Once the frame arrived, it keeps twice the frame while decoding it,
+//! then once the frame for the decoded batch until the batch is committed. It never asks for more
+//! memory while it holds a frame. The memory of the first frame is charged to the tenant of the
+//! tenant header, or to the default tenant, and the memory of later frames to the tenant that the
+//! schema frame names. A frame is committed on a blocking thread holding one of
 //! [`IngesterConfig::max_concurrent_decodes`](crate::IngesterConfig::max_concurrent_decodes)
 //! slots, the same ones HTTP writes take, so committing never runs on the workers that serve
 //! connections.
 //!
+//! When memory is short after a batch was acknowledged, a stream first looks, without waiting,
+//! whether the client ended it, so that a client that waits for the end of the stream does not
+//! get an error for batches that were written.
+//!
 //! A stream that cannot get its memory or a slot within
 //! [`IngesterConfig::queue_timeout`](crate::IngesterConfig::queue_timeout) fails with
-//! `RESOURCE_EXHAUSTED`, which `prom-router` answers with 429, and a frame that takes longer than
-//! [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout) to arrive fails it with
-//! `UNAVAILABLE`. A frame larger than the limit fails with `RESOURCE_EXHAUSTED` and the
+//! `RESOURCE_EXHAUSTED`, which `prom-router` answers with 429. A batch that arrives once the
+//! ingester is no longer ready fails it with `UNAVAILABLE`, and so does a frame that takes longer
+//! than [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout) to arrive. A frame larger than the limit fails with `RESOURCE_EXHAUSTED` and the
 //! `x-prometheus-max-batch-bytes` metadata, from which `prom-router` learns the limit and splits
 //! its batches.
 //!
@@ -59,7 +65,7 @@ use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
-use futures_util::{Stream, StreamExt};
+use futures_util::{FutureExt, Stream, StreamExt};
 use prometheus_ingest::{IngestError, IngestStreamDecoder, parse_tenant_header};
 use tokio::net::{TcpListener, TcpStream};
 use tonic::{Request, Response, Status, Streaming};
@@ -175,10 +181,14 @@ fn incoming(listener: TcpListener) -> impl Stream<Item = std::io::Result<TcpStre
 struct PutStream {
     frames: Streaming<FlightData>,
     decoder: IngestStreamDecoder,
+    state: Arc<AppState>,
     ingester: Arc<Ingester>,
-    /// Tenant that the memory of the next frame is reserved for: the one of the last batch, or of
-    /// the tenant header, or the default tenant.
+    /// Tenant that the memory of the next frame is reserved for: the stream's tenant once its
+    /// schema frame was decoded, and before that the one of the tenant header, or the default
+    /// tenant.
     tenant_id: String,
+    /// Whether a batch of the stream was committed and acknowledged.
+    acked: bool,
 }
 
 impl PutStream {
@@ -187,48 +197,79 @@ impl PutStream {
     async fn next_ack(&mut self) -> Option<Result<PutResult, Status>> {
         let config = self.ingester.config();
         let requests = self.ingester.requests();
-        let max_frame = frame_limit(&self.ingester);
+        // Enough to read the largest frame and to decode it. A stream that holds a frame then
+        // never waits for more memory: streams that each held a frame while they waited for more
+        // could take all of it and wait for each other until they all fail.
+        let read_bytes = frame_limit(&self.ingester).saturating_mul(2);
         loop {
-            // Reserve the largest frame before reading one: once tonic reads a frame, its memory
-            // is taken.
+            // Reserve before reading a frame: once tonic reads a frame, its memory is taken.
             let mut reservation = requests.reservation(&self.tenant_id);
-            if let Err(e) = reservation.resize(max_frame).await {
-                return Some(Err(e.grpc_status()));
+            let mut peeked = None;
+            if reservation.try_resize(read_bytes).is_err() {
+                if self.acked {
+                    // A stream whose batches were acknowledged usually has only its end left,
+                    // which takes no memory. Look for it without waiting, so that a client that
+                    // waits for the end gets no error for batches that were written. A frame
+                    // found here was read without a reservation, but it is at most one frame.
+                    match self.frames.next().now_or_never() {
+                        Some(None) => return None,
+                        Some(Some(Err(status))) => return Some(Err(self.stream_status(status))),
+                        Some(Some(Ok(frame))) => peeked = Some(frame),
+                        None => {}
+                    }
+                }
+                if let Err(e) = reservation.resize(read_bytes).await {
+                    return Some(Err(e.grpc_status()));
+                }
             }
-            let frame = match tokio::time::timeout(config.body_timeout, self.frames.next()).await {
-                Err(_) => return Some(Err(Error::BodyTimeout(config.body_timeout).grpc_status())),
-                Ok(None) => return None,
-                Ok(Some(Err(status))) => return Some(Err(self.stream_status(status))),
-                Ok(Some(Ok(frame))) => frame,
+            let frame = match peeked {
+                Some(frame) => frame,
+                None => match tokio::time::timeout(config.body_timeout, self.frames.next()).await {
+                    Err(_) => {
+                        return Some(Err(Error::BodyTimeout(config.body_timeout).grpc_status()));
+                    }
+                    Ok(None) => return None,
+                    Ok(Some(Err(status))) => return Some(Err(self.stream_status(status))),
+                    Ok(Some(Ok(frame))) => frame,
+                },
             };
             let frame_bytes = frame_bytes(&frame);
-            // The frame and the copy that decoding makes of its body.
-            if let Err(e) = reservation.resize(frame_bytes.saturating_mul(2)).await {
+            // The frame and the copy that decoding makes of its body. Tonic rejects frames larger
+            // than the limit, so this only shrinks the reservation.
+            if let Err(e) = reservation.try_resize(frame_bytes.saturating_mul(2)) {
                 return Some(Err(e.grpc_status()));
             }
             let decoded = self.decoder.push_frame(&frame);
             drop(frame);
             let request = match decoded {
                 Ok(Some(request)) => request,
-                // A schema frame.
-                Ok(None) => continue,
+                // A schema frame, which names the stream's tenant. Reserve the next frames for it.
+                Ok(None) => {
+                    if let Some(tenant_id) = self.decoder.tenant_id()
+                        && tenant_id != self.tenant_id
+                    {
+                        if let Err(e) = validate_tenant_id(tenant_id)
+                            .and_then(|()| self.ingester.check_room(tenant_id))
+                        {
+                            return Some(Err(e.grpc_status()));
+                        }
+                        self.tenant_id = tenant_id.to_owned();
+                    }
+                    continue;
+                }
                 Err(e) => return Some(Err(e.grpc_status())),
             };
-            if let Err(e) = validate_tenant_id(&request.tenant_id) {
-                return Some(Err(e.grpc_status()));
+            // Like HTTP writes, batches are refused once the ingester stops being ready, so that
+            // open streams do not hold up a shutdown.
+            if !self.state.is_ready() {
+                return Some(Err(Error::Closed.grpc_status()));
             }
-            // The decoded batch, charged to its tenant.
-            if request.tenant_id == self.tenant_id {
-                if let Err(e) = reservation.resize(frame_bytes).await {
-                    return Some(Err(e.grpc_status()));
-                }
-            } else {
-                let mut charged = requests.reservation(&request.tenant_id);
-                if let Err(e) = charged.resize(frame_bytes).await {
-                    return Some(Err(e.grpc_status()));
-                }
-                reservation = charged;
-                self.tenant_id.clone_from(&request.tenant_id);
+            // The decoder took the tenant of the batch from the schema frame, which the
+            // reservation is charged to.
+            debug_assert_eq!(request.tenant_id, self.tenant_id);
+            // The decoded batch.
+            if let Err(e) = reservation.try_resize(frame_bytes) {
+                return Some(Err(e.grpc_status()));
             }
             if let Err(e) = self.ingester.check_room(&request.tenant_id) {
                 return Some(Err(e.grpc_status()));
@@ -247,9 +288,12 @@ impl PutStream {
             })
             .await;
             return Some(match committed {
-                Ok(Ok(written)) => Ok(PutResult {
-                    app_metadata: written.to_le_bytes().to_vec().into(),
-                }),
+                Ok(Ok(written)) => {
+                    self.acked = true;
+                    Ok(PutResult {
+                        app_metadata: written.to_le_bytes().to_vec().into(),
+                    })
+                }
                 Ok(Err(e)) => Err(e.grpc_status()),
                 Err(e) => Err(Error::Task(e).grpc_status()),
             });
@@ -324,8 +368,10 @@ impl FlightService for FlightIngest {
             PutStream {
                 frames: request.into_inner(),
                 decoder,
+                state: Arc::clone(&self.state),
                 ingester,
                 tenant_id,
+                acked: false,
             },
             false,
         );
@@ -420,16 +466,24 @@ mod tests {
         builder.finish().unwrap().batch
     }
 
+    type Client =
+        arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>;
+    type Server = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
+
     /// An ingester serving Flight on a free local port, and a client of it.
     async fn start(
         name: &str,
         configure: impl FnOnce(&mut IngesterConfig),
-    ) -> (
-        Arc<Ingester>,
-        arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
-        tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
-        std::path::PathBuf,
-    ) {
+    ) -> (Arc<Ingester>, Client, Server, std::path::PathBuf) {
+        let (state, client, server, dir) = start_with_state(name, configure).await;
+        (Arc::clone(state.ingester()), client, server, dir)
+    }
+
+    /// Like [`start`], returning the server's state instead of its ingester.
+    async fn start_with_state(
+        name: &str,
+        configure: impl FnOnce(&mut IngesterConfig),
+    ) -> (Arc<AppState>, Client, Server, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "prom-ingester-flight-{name}-{}",
             std::process::id()
@@ -444,12 +498,12 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(serve(
             listener,
-            state,
+            Arc::clone(&state),
             DEFAULT_MAX_CONCURRENT_STREAMS,
             std::future::pending(),
         ));
         let client = connect_ingest_client(endpoint).await.unwrap();
-        (ingester, client, server, dir)
+        (state, client, server, dir)
     }
 
     /// A `do_put` request whose frames the test sends one at a time.
@@ -486,6 +540,25 @@ mod tests {
         );
     }
 
+    /// Waits until the request memory reserved by `tenant_id` satisfies `done`, and returns it.
+    async fn wait_for_tenant_bytes(
+        ingester: &Ingester,
+        tenant_id: &str,
+        done: impl Fn(usize) -> bool,
+    ) -> usize {
+        for _ in 0..500 {
+            let bytes = ingester.requests().tenant_bytes(tenant_id);
+            if done(bytes) {
+                return bytes;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "tenant {tenant_id:?} reserved {} bytes of request memory",
+            ingester.requests().tenant_bytes(tenant_id)
+        );
+    }
+
     #[tokio::test]
     async fn holds_memory_before_each_frame_and_until_the_batch_is_committed() {
         let (ingester, mut client, server, dir) = start("holds", |config| {
@@ -502,9 +575,9 @@ mod tests {
         send.send(frames.next().unwrap()).await.unwrap();
         let mut acks = client.do_put(request).await.unwrap().into_inner();
 
-        // The largest frame, before the batch frame arrives.
-        let max_frame = ingester.config().flight_batch_bytes() + FLIGHT_FRAME_OVERHEAD;
-        reserved(&ingester, max_frame).await;
+        // The largest frame and its decoded copy, before the batch frame arrives.
+        let read_bytes = 2 * (ingester.config().flight_batch_bytes() + FLIGHT_FRAME_OVERHEAD);
+        reserved(&ingester, read_bytes).await;
 
         // The frame itself, while its batch waits to be committed.
         let frame = frames.next().unwrap();
@@ -517,10 +590,109 @@ mod tests {
         let ack = acks.message().await.unwrap().expect("an acknowledgment");
         assert_eq!(ack.app_metadata.as_ref(), 1u64.to_le_bytes().as_slice());
         // The largest frame again, before the next frame.
-        reserved(&ingester, max_frame).await;
+        reserved(&ingester, read_bytes).await;
         drop(send);
         assert!(matches!(acks.message().await, Ok(None)));
         reserved(&ingester, 0).await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ends_an_acknowledged_stream_cleanly_when_memory_is_short() {
+        let (ingester, mut client, server, dir) = start("eof", |config| {
+            config.max_concurrent_decodes = 1;
+            // Long enough that waiting for memory would fail the test's timeout.
+            config.queue_timeout = Duration::from_secs(30);
+        })
+        .await;
+        // The only slot, so that the stream stops right before it commits.
+        let slot = ingester.requests().decode_slot().await.unwrap();
+        let frames = prometheus_ingest::encode_ingest_flight_data("team-a", &batch()).unwrap();
+        let (send, request) = manual(Some("team-a"));
+        for frame in frames {
+            send.send(frame).await.unwrap();
+        }
+        let mut acks = client.do_put(request).await.unwrap().into_inner();
+        let requests = ingester.requests();
+        let batch_bytes = wait_for_tenant_bytes(&ingester, "team-a", |bytes| {
+            bytes > 0 && bytes < ingester.config().flight_batch_bytes()
+        })
+        .await;
+
+        // The rest of request memory is taken, and the client ends the stream.
+        let config = ingester.config();
+        let capacity = config.request_capacity();
+        let limit = requests.tenant_limit();
+        let mut hog_a = requests.reservation("hog-a");
+        hog_a.resize(limit).await.unwrap();
+        let mut hog_b = requests.reservation("hog-b");
+        hog_b.resize(capacity - limit - batch_bytes).await.unwrap();
+        drop(send);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        drop(slot);
+        let ack = acks.message().await.unwrap().expect("an acknowledgment");
+        assert_eq!(ack.app_metadata.as_ref(), 1u64.to_le_bytes().as_slice());
+        let end = tokio::time::timeout(Duration::from_secs(5), acks.message())
+            .await
+            .expect("the end is read without waiting for memory");
+        assert!(matches!(end, Ok(None)), "{end:?}");
+        drop((hog_a, hog_b));
+        reserved(&ingester, 0).await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn charges_frames_after_the_schema_to_the_descriptor_tenant() {
+        let (ingester, mut client, server, dir) = start("descriptor-tenant", |_| {}).await;
+        let mut frames = prometheus_ingest::encode_ingest_flight_data("team-a", &batch())
+            .unwrap()
+            .into_iter();
+        // No tenant header: the tenant comes from the schema frame's descriptor.
+        let (send, request) = manual(None);
+        send.send(frames.next().unwrap()).await.unwrap();
+        let mut acks = client.do_put(request).await.unwrap().into_inner();
+        let read_bytes = 2 * (ingester.config().flight_batch_bytes() + FLIGHT_FRAME_OVERHEAD);
+        wait_for_tenant_bytes(&ingester, "team-a", |bytes| bytes == read_bytes).await;
+        assert_eq!(
+            ingester
+                .requests()
+                .tenant_bytes(&ingester.config().default_tenant_id),
+            0
+        );
+
+        send.send(frames.next().unwrap()).await.unwrap();
+        drop(send);
+        let ack = acks.message().await.unwrap().expect("an acknowledgment");
+        assert_eq!(ack.app_metadata.as_ref(), 1u64.to_le_bytes().as_slice());
+        assert!(matches!(acks.message().await, Ok(None)));
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refuses_batches_of_open_streams_once_not_ready() {
+        let (state, mut client, server, dir) = start_with_state("not-ready", |_| {}).await;
+        let frames = prometheus_ingest::encode_ingest_flight_data("team-a", &batch()).unwrap();
+        let (send, request) = manual(Some("team-a"));
+        send.send(frames[0].clone()).await.unwrap();
+        send.send(frames[1].clone()).await.unwrap();
+        let mut acks = client.do_put(request).await.unwrap().into_inner();
+        let ack = acks.message().await.unwrap().expect("an acknowledgment");
+        assert_eq!(ack.app_metadata.as_ref(), 1u64.to_le_bytes().as_slice());
+
+        // Shutdown starts while the stream is open.
+        state.set_ready(false);
+        send.send(frames[1].clone()).await.unwrap();
+        let status = acks
+            .message()
+            .await
+            .expect_err("a batch after shutdown started is refused");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+        drop(send);
+        reserved(state.ingester(), 0).await;
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

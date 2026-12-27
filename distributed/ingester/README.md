@@ -31,10 +31,20 @@ prom-router ─▶ Arrow Flight do_put (IngestAPI) ─▶ IPC batch ─▶ Tenan
   4xx to `INVALID_ARGUMENT`. HA replica labels are not dropped from these batches; whoever builds
   them must drop them.
 - Arrow Flight streams share the request memory with HTTP writes, and are admitted the same way:
-  - Before reading each frame, a stream reserves the largest frame it accepts,
-    `--flight.max-batch-bytes` (default 4MiB) plus 64KiB, so a burst of streams never holds more
-    than the request memory. Once the frame arrived it keeps twice the frame while decoding it,
-    then the frame until its batch is committed. A frame must arrive within 30s.
+  - Before reading each frame, a stream reserves enough to read and decode the largest frame it
+    accepts, twice `--flight.max-batch-bytes` (default 4MiB) plus 64KiB, so a burst of streams
+    never holds more than the request memory, and a stream that holds a frame never waits for
+    more. Once the frame arrived it keeps twice the frame while decoding it, then the frame until
+    its batch is committed. A frame must arrive within 30s. The first frame is charged to the
+    tenant of `x-scope-orgid`, or the default tenant, and later frames to the tenant of the
+    `FlightDescriptor`.
+  - When memory is short after a batch was acknowledged, a stream checks without waiting whether
+    the client ended it, so that the end of a stream whose batches were written is never an
+    error.
+  - Once the ingester stops being ready for shutdown, open streams refuse further batches with
+    `UNAVAILABLE`.
+  - A batch whose new series are over the tenant's series limit fails with `INVALID_ARGUMENT`,
+    and the `x-prometheus-written-samples` metadata says how many of its samples were written.
   - A larger batch is rejected before it is read, with `RESOURCE_EXHAUSTED` and the
     `x-prometheus-max-batch-bytes` metadata, from which `prom-router` learns the limit and splits
     its batches without failing the write.

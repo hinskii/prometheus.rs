@@ -24,8 +24,8 @@ use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::{FlightData, PutResult};
 use futures_util::{Stream, StreamExt};
 use prometheus_ingest::{
-    DEFAULT_MAX_INGEST_BATCH_BYTES, IngestError, TENANT_HEADER, compact_record_batch,
-    encode_ingest_flight_data,
+    DEFAULT_MAX_INGEST_BATCH_BYTES, IngestError, TENANT_HEADER, WRITTEN_SAMPLES_HEADER,
+    compact_record_batch, encode_ingest_flight_data,
 };
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
@@ -356,14 +356,12 @@ impl ShardForwarder for FlightForwarder {
                 // deadline across any adaptive re-splits, updating `round_written` per ack so
                 // already-acked chunks are preserved on any subsequent error or timeout.
                 let mut round_written = 0u64;
-                let chunks = encoded.chunks.len();
                 let send_res = tokio::time::timeout(
                     remaining_timeout,
                     send_flight_frames(
                         &mut client,
                         tenant_id,
                         encoded.frames,
-                        chunks,
                         hard_limit,
                         remaining_timeout,
                         &mut round_written,
@@ -582,17 +580,12 @@ fn classify_send_status(status: Status, hard_limit: usize, acked_chunks: usize) 
     }
 }
 
-/// Sends `frames`, which carry `chunks` record batches, as one `do_put` stream and adds the
-/// samples that each acknowledgment reports to `written_samples`.
-///
-/// A status that ends the stream after every chunk was acknowledged is success: everything sent
-/// was written, and the ingester may still fail the stream while it waits for the client to end
-/// it, for example when it has no memory to read another frame.
+/// Sends `frames` as one `do_put` stream and adds the samples that each acknowledgment reports
+/// to `written_samples`, see [`read_acks`].
 async fn send_flight_frames(
     client: &mut FlightServiceClient<Channel>,
     tenant_id: &str,
     frames: Vec<FlightData>,
-    chunks: usize,
     hard_limit: usize,
     timeout: Duration,
     written_samples: &mut u64,
@@ -612,14 +605,16 @@ async fn send_flight_frames(
         .do_put(request)
         .await
         .map_err(|s| classify_send_status(s, hard_limit, 0))?;
-    read_acks(response.into_inner(), chunks, hard_limit, written_samples).await
+    read_acks(response.into_inner(), hard_limit, written_samples).await
 }
 
-/// Reads the acknowledgments of a `do_put` stream that sent `chunks` record batches, see
-/// [`send_flight_frames`].
+/// Reads the acknowledgments of a `do_put` stream until it ends, and adds the samples that each
+/// acknowledgment reports to `written_samples`.
+///
+/// A status that ends the stream fails the write. If the batch it failed was partly written, the
+/// status says how many of its samples were in [`WRITTEN_SAMPLES_HEADER`], and they are added too.
 async fn read_acks(
     mut acks: impl Stream<Item = Result<PutResult, Status>> + Unpin,
-    chunks: usize,
     hard_limit: usize,
     written_samples: &mut u64,
 ) -> Result<(), SendError> {
@@ -628,8 +623,8 @@ async fn read_acks(
         let ack = match acks.next().await {
             Some(Ok(ack)) => ack,
             None => break,
-            Some(Err(_)) if chunks > 0 && acked_chunks >= chunks => break,
             Some(Err(status)) => {
+                *written_samples = written_samples.saturating_add(parse_written_samples(&status));
                 return Err(classify_send_status(status, hard_limit, acked_chunks));
             }
         };
@@ -640,6 +635,16 @@ async fn read_acks(
         }
     }
     Ok(())
+}
+
+/// Samples of a partly written batch that `status` reports, 0 if none.
+fn parse_written_samples(status: &Status) -> u64 {
+    status
+        .metadata()
+        .get(WRITTEN_SAMPLES_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 fn parse_payload_limit_header(status: &Status) -> Option<usize> {
@@ -787,7 +792,6 @@ mod tests {
                 &mut client,
                 invalid,
                 Vec::new(),
-                0,
                 DEFAULT_MAX_INGEST_BATCH_BYTES,
                 DEFAULT_FORWARD_TIMEOUT,
                 &mut written,
@@ -808,39 +812,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_status_after_every_chunk_was_acknowledged_is_success() {
-        // The ingester committed both chunks, then failed the stream while it waited for its end.
-        let mut written = 0;
-        let acks = futures_util::stream::iter([
-            ack(3),
-            ack(4),
-            Err(Status::resource_exhausted("request memory is full")),
-        ]);
-        let res = read_acks(acks, 2, DEFAULT_MAX_INGEST_BATCH_BYTES, &mut written).await;
-        assert!(res.is_ok());
-        assert_eq!(written, 7);
-
-        // A status before the last chunk was acknowledged still fails the write, and keeps what
+    async fn a_status_fails_the_write_and_keeps_what_was_written() {
+        // A status after the last chunk was acknowledged still fails the write, and keeps what
         // was acknowledged.
         let mut written = 0;
         let acks = futures_util::stream::iter([
             ack(3),
-            Err(Status::resource_exhausted("request memory is full")),
+            ack(4),
+            Err(Status::internal("the ingester failed")),
         ]);
-        let res = read_acks(acks, 2, DEFAULT_MAX_INGEST_BATCH_BYTES, &mut written).await;
-        assert!(
-            matches!(res, Err(SendError::Other(IngestError::RateLimited(_)))),
-            "a status before the last acknowledgment is an error"
-        );
-        assert_eq!(written, 3);
-
-        // So does a status on a stream that sent no chunk.
-        let acks = futures_util::stream::iter([Err(Status::unavailable("closed"))]);
-        let res = read_acks(acks, 0, DEFAULT_MAX_INGEST_BATCH_BYTES, &mut 0).await;
+        let res = read_acks(acks, DEFAULT_MAX_INGEST_BATCH_BYTES, &mut written).await;
         assert!(matches!(
             res,
-            Err(SendError::Other(IngestError::Unavailable(_)))
+            Err(SendError::Other(IngestError::Internal(_)))
         ));
+        assert_eq!(written, 7);
+
+        // A batch that was partly written says how much in the status.
+        let mut written = 0;
+        let mut partly = Status::invalid_argument("series limit");
+        partly.metadata_mut().insert(
+            WRITTEN_SAMPLES_HEADER,
+            tonic::metadata::MetadataValue::from(5u64),
+        );
+        let acks = futures_util::stream::iter([ack(3), Err(partly)]);
+        let res = read_acks(acks, DEFAULT_MAX_INGEST_BATCH_BYTES, &mut written).await;
+        assert!(res.is_err());
+        assert_eq!(written, 8);
+
+        // A stream that ends without a status succeeds.
+        let mut written = 0;
+        let acks = futures_util::stream::iter([ack(3), ack(4)]);
+        let res = read_acks(acks, DEFAULT_MAX_INGEST_BATCH_BYTES, &mut written).await;
+        assert!(res.is_ok());
+        assert_eq!(written, 7);
     }
 
     #[tokio::test]
