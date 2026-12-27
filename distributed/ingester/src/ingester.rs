@@ -20,12 +20,13 @@ use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use prometheus_ingest::{
-    Rw2Decoder, Rw2ResponseHeaders, parse_content_encoding, parse_rw2_content_type,
+    DecodeLimits, Rw2Decoder, Rw2ResponseHeaders, parse_content_encoding, parse_rw2_content_type,
 };
 use prometheus_storage::{MemTable, PartialAppend, SealedTable, Tenants};
 use prometheus_vortex::{CompressionPreset, VortexSession, default_session, write_vortex_file};
 use tokio::sync::{OwnedMutexGuard, RwLock, Semaphore};
 
+use crate::admission::RequestBudget;
 use crate::parts::LocalParts;
 use crate::{Error, IngesterConfig, Part, Result, validate_tenant_id};
 
@@ -104,6 +105,8 @@ pub struct Ingester {
     ///
     /// [`DECODER_RETAINED_BYTES`]: crate::DECODER_RETAINED_BYTES
     decoders: Mutex<Vec<Rw2Decoder>>,
+    /// Memory and decode slots of write requests.
+    requests: Arc<RequestBudget>,
     /// Woken when sealed tables are waiting or memory runs low, so that they are written before the
     /// next tick.
     flush_needed: Arc<tokio::sync::Notify>,
@@ -295,6 +298,7 @@ impl Ingester {
         let parts = LocalParts::open(&config.data_dir)?;
         let tenants = Tenants::new(config.rw2.ingest().schema().clone(), config.limits);
         let cut_runtime = CutRuntime::new(config.cut_threads)?;
+        let requests = Arc::new(RequestBudget::new(&config));
         let writers = Arc::new(Semaphore::new(config.max_concurrent_cuts));
         let evictions = Arc::new(Semaphore::new(config.cut_threads));
         let parts = Arc::new(parts);
@@ -314,6 +318,7 @@ impl Ingester {
             spawned: std::sync::atomic::AtomicUsize::new(0),
         });
         Ok(Self {
+            requests,
             config,
             tenants,
             parts,
@@ -360,9 +365,10 @@ impl Ingester {
     /// rejections that pass once cuts or uploads catch up to 503, which senders retry, and those
     /// that a tenant's own writes cause, including `max_tenants`, to 429.
     ///
-    /// This does not bound the memory of requests: the caller that reads request bodies enforces
+    /// This does not bound the memory of requests: the HTTP handler of
+    /// [`http::router`](crate::http::router) takes memory from
     /// [`IngesterConfig::max_request_bytes`] and [`IngesterConfig::max_tenant_request_bytes`], and
-    /// limits how many requests are decoded at a time. Here,
+    /// a decode slot, before it calls this, and other callers must do the same themselves. Here,
     /// [`IngesterConfig::max_concurrent_decodes`] only bounds the decoders kept between requests.
     pub fn push_rw2<'a>(
         &self,
@@ -370,6 +376,24 @@ impl Ingester {
         content_type: &str,
         content_encodings: impl IntoIterator<Item = &'a str>,
         body: &[u8],
+    ) -> Result<Rw2ResponseHeaders> {
+        self.push_rw2_with_limits(
+            tenant_id,
+            content_type,
+            content_encodings,
+            body,
+            self.config.rw2.decode_limits(),
+        )
+    }
+
+    /// Like [`push_rw2`](Self::push_rw2), with `limits` tightening the decoder's limits.
+    pub(crate) fn push_rw2_with_limits<'a>(
+        &self,
+        tenant_id: &str,
+        content_type: &str,
+        content_encodings: impl IntoIterator<Item = &'a str>,
+        body: &[u8],
+        limits: DecodeLimits,
     ) -> Result<Rw2ResponseHeaders> {
         // Negotiate the protocol first, so that an unsupported `Content-Type` or
         // `Content-Encoding` gets 415 also for an invalid tenant or while writes are rejected.
@@ -386,7 +410,7 @@ impl Ingester {
             .unwrap_or_else(PoisonError::into_inner)
             .pop()
             .unwrap_or_else(|| Rw2Decoder::new(self.config.rw2.clone()));
-        let decoded = decoder.decode_compressed(encoding, body);
+        let decoded = decoder.decode_compressed_with_limits(encoding, body, limits);
         {
             let mut pool = self.decoders.lock().unwrap_or_else(PoisonError::into_inner);
             if pool.len() < self.config.max_concurrent_decodes {
@@ -517,10 +541,17 @@ impl Ingester {
     }
 
     /// Fails with the error that a push would return right away because local parts or memory are
-    /// full, or because the tenant's samples wait too long for a part.
+    /// full, or because the tenant's samples wait too long for a part, so that callers can reject a
+    /// request before reading it.
     ///
-    /// Local parts that need a recount are recounted on the calling thread if `recount_now`, and
-    /// otherwise in the background, rejecting the request until then.
+    /// It does not block, so async code can call it: local parts that need a recount are recounted
+    /// in the background, and until then the request is rejected.
+    pub(crate) fn check_room(&self, tenant_id: &str) -> Result<()> {
+        self.room(tenant_id, false)
+    }
+
+    /// Like [`check_room`](Self::check_room), but recounts local parts on the calling thread if
+    /// `recount_now`.
     fn room(&self, tenant_id: &str, recount_now: bool) -> Result<()> {
         if self.is_closed() {
             return Err(Error::Closed);
@@ -590,6 +621,11 @@ impl Ingester {
             }
         }
         Ok(())
+    }
+
+    /// Returns the memory and decode slots of write requests.
+    pub(crate) fn requests(&self) -> &Arc<RequestBudget> {
+        &self.requests
     }
 
     /// Returns `true` while local parts take up [`IngesterConfig::max_local_bytes`], so that the
@@ -995,6 +1031,13 @@ impl Ingester {
         self.parts.bytes()
     }
 
+    /// Returns the memory that write requests have reserved while they are read and decoded, see
+    /// [`IngesterConfig::max_request_bytes`].
+    #[must_use]
+    pub fn request_bytes(&self) -> usize {
+        self.requests.reserved_bytes()
+    }
+
     /// Returns the memory used by the samples and series of all tenants.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
@@ -1168,11 +1211,15 @@ impl Drop for CutRuntime {
 mod tests {
     use std::path::PathBuf;
 
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
     use prometheus_ingest::RW2_CONTENT_TYPE;
     use prometheus_schema::Sample;
     use prometheus_storage::{Limits, TenantLimits};
+    use tower::ServiceExt;
 
     use super::*;
+    use crate::http::{AppState, router};
 
     struct TempDir(PathBuf);
 
@@ -1318,7 +1365,7 @@ mod tests {
         let _ = flush_was_requested(&ingester).await;
         // A tenant without samples is rejected before decoding, because all tenants' memory is
         // within its headroom.
-        let err = ingester.room("b", false).unwrap_err();
+        let err = ingester.check_room("b").unwrap_err();
         assert!(
             matches!(err, Error::Storage(prometheus_storage::Error::TotalFull)),
             "{err}"
@@ -1347,7 +1394,7 @@ mod tests {
             table.register("up", [("job", job.as_str())]).unwrap();
         }
         let _ = flush_was_requested(&ingester).await;
-        let err = ingester.room("a", false).unwrap_err();
+        let err = ingester.check_room("a").unwrap_err();
         assert!(matches!(err, Error::TenantOverShare { .. }), "{err}");
         assert!(
             !flush_was_requested(&ingester).await,
@@ -1380,30 +1427,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writes_fail_while_samples_wait_too_long_for_a_part() {
+    async fn writes_and_readiness_fail_while_samples_wait_too_long_for_a_part() {
         let dir = TempDir::new("behind");
         let mut config = IngesterConfig::new(&dir.0);
         config.part_interval = Duration::from_millis(10);
         config.max_unflushed_age = Some(Duration::from_millis(50));
-        let ingester = Ingester::open(config).unwrap();
+        let ingester = Arc::new(Ingester::open(config).unwrap());
+        let state = Arc::new(AppState::new(Arc::clone(&ingester)));
+        state.set_ready(true);
+        let ready = || async {
+            let request = Request::get("/-/ready").body(Body::empty()).unwrap();
+            router(Arc::clone(&state))
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        };
 
         commit(&ingester, "a", 1_000);
-        ingester.room("a", false).unwrap();
-        assert!(!ingester.is_flush_behind());
+        ingester.check_room("a").unwrap();
+        assert_eq!(ready().await, StatusCode::OK);
 
         // No cut ran, as if every one had failed.
         std::thread::sleep(Duration::from_millis(100));
-        let err = ingester.room("a", false).unwrap_err();
+        let err = ingester.check_room("a").unwrap_err();
         assert!(matches!(err, Error::FlushBehind { .. }), "{err}");
         assert_eq!(err.http_status_code(), 503);
         // Tenants without samples waiting are not affected.
-        ingester.room("b", false).unwrap();
+        ingester.check_room("b").unwrap();
         assert!(ingester.is_flush_behind());
+        assert_eq!(ready().await, StatusCode::SERVICE_UNAVAILABLE);
 
         ingester.cut_parts().await.unwrap();
-        ingester.room("a", false).unwrap();
+        ingester.check_room("a").unwrap();
         assert_eq!(ingester.unflushed_age(), Duration::ZERO);
-        assert!(!ingester.is_flush_behind());
+        assert_eq!(ready().await, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1540,7 +1598,7 @@ mod tests {
         // No cut runs while the tenant writes nothing, and then it writes again.
         std::thread::sleep(Duration::from_millis(100));
         commit(&ingester, "a", 2_000);
-        ingester.room("a", false).unwrap();
+        ingester.check_room("a").unwrap();
         assert!(ingester.unflushed_age() < Duration::from_millis(50));
     }
 
@@ -1558,7 +1616,7 @@ mod tests {
         assert!(ingester.is_flush_behind());
         assert_eq!(ingester.flush_sealed().await.unwrap().parts, 1);
         assert_eq!(ingester.unflushed_age(), Duration::ZERO);
-        ingester.room("a", false).unwrap();
+        ingester.check_room("a").unwrap();
     }
 
     #[tokio::test]
@@ -1603,6 +1661,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readiness_fails_once_the_ingester_is_closed() {
+        let dir = TempDir::new("closed-ready");
+        let ingester = Arc::new(Ingester::open(IngesterConfig::new(&dir.0)).unwrap());
+        let state = Arc::new(AppState::new(Arc::clone(&ingester)));
+        state.set_ready(true);
+        let ready = || async {
+            let request = Request::get("/-/ready").body(Body::empty()).unwrap();
+            router(Arc::clone(&state))
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        };
+        assert_eq!(ready().await, StatusCode::OK);
+        ingester.close();
+        assert_eq!(ready().await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
     async fn memory_full_of_series_does_not_wake_the_cut_loop() {
         let dir = TempDir::new("series-full");
         let mut config = IngesterConfig::new(&dir.0);
@@ -1622,7 +1699,7 @@ mod tests {
         assert_eq!(ingester.tenants.sample_bytes(), 0);
         let _ = flush_was_requested(&ingester).await;
         for tenant in ["s0", "b"] {
-            let err = ingester.room(tenant, false).unwrap_err();
+            let err = ingester.check_room(tenant).unwrap_err();
             assert!(
                 matches!(err, Error::Storage(prometheus_storage::Error::TotalFull)),
                 "{err}"
