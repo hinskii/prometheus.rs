@@ -14,7 +14,7 @@
 //! Admission of write requests: the memory they may use while they are read and decoded, and how
 //! many are decoded at once.
 //!
-//! A request first reserves its compressed size, before its body is read, and then the memory that
+//! A request first reserves its compressed size, as its body arrives, and then the memory that
 //! decoding it is expected to use, before it is decoded. Both come out of one byte budget,
 //! [`IngesterConfig::max_request_bytes`], of which one tenant may hold at most
 //! [`IngesterConfig::max_tenant_request_bytes`]. A request that cannot get its bytes, within the
@@ -26,7 +26,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use prometheus_ingest::{Compression, DecodeLimits, Rw2Config, decoded_len_hint};
+use prometheus_ingest::{
+    Compression, DecodeLimits, Rw2Config, ZstdFrameSizes, decoded_len_hint, zstd_frame_sizes,
+};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::{Error, IngesterConfig, Result};
@@ -61,49 +63,60 @@ const MIN_LABEL_BYTES: usize = 1 << 20;
 const ZSTD_EXPANSION: usize = 16;
 
 /// How much a limit of a [`DecodeReservation`] grows each time a request hits it. Each step decodes
-/// the request again, so a request is decoded at most four times before it reaches the default
-/// [`Rw2Config::max_expanded_label_bytes`] from [`MIN_LABEL_BYTES`].
+/// the request again. Labels reach the default [`Rw2Config::max_expanded_label_bytes`] from
+/// [`MIN_LABEL_BYTES`] in four steps, and zstd decompressed bytes reach the default
+/// [`Rw2Config::max_decoded_bytes`] from their estimate in up to six, but the two limits grow
+/// independently, so [`MAX_DECODES`] bounds the total.
 const WIDEN_FACTOR: usize = 4;
+
+/// Most times one request is decoded, so that a request that keeps hitting its limits cannot hold
+/// a decode slot for long. A request that hits a limit on its last decode fails with 413.
+const MAX_DECODES: usize = 8;
 
 /// The memory budget and decode slots of write requests. Shared by all requests of an
 /// [`Ingester`](crate::Ingester).
+///
+/// Memory is not handed out in order of arrival: a request takes it as soon as its bytes fit, so
+/// that a large request that waits never holds up smaller ones, of its own or of other tenants,
+/// that fit. A large request may then wait while smaller ones keep taking memory, but only up to
+/// [`IngesterConfig::queue_timeout`], after which it returns 429 and is retried.
 #[derive(Debug)]
 pub(crate) struct RequestBudget {
-    /// Free memory of requests, in KiB, because a permit acquisition counts at most `u32::MAX`.
-    kib: Arc<Semaphore>,
     /// Bytes requests can reserve in total.
     capacity: usize,
-    /// Bytes one tenant can reserve, in whole KiB.
+    /// Bytes one tenant can reserve.
     tenant_limit: usize,
-    /// Bytes each tenant has reserved, each reservation rounded up to whole KiB like the permits it
-    /// holds, so that many small reservations cannot take more of `kib` than of the tenant's
-    /// limit. Tenants without reservations are removed.
-    tenants: Mutex<HashMap<String, usize>>,
-    /// Woken whenever a tenant's reservations shrink, for requests that wait for their tenant's
-    /// share.
-    tenant_freed: Notify,
+    /// What is reserved, in total and by each tenant.
+    state: Mutex<BudgetState>,
+    /// Woken whenever reservations shrink, for requests that wait for memory or for their
+    /// tenant's share.
+    freed: Notify,
     /// Slots of requests being decoded and committed.
     decodes: Arc<Semaphore>,
     /// Longest wait for memory or a decode slot.
     wait: Duration,
 }
 
+/// What a [`RequestBudget`] has handed out.
+#[derive(Debug, Default)]
+struct BudgetState {
+    /// Bytes reserved by all requests.
+    reserved: usize,
+    /// Bytes reserved by the requests of each tenant. Tenants without reservations are removed.
+    tenants: HashMap<String, usize>,
+}
+
 impl RequestBudget {
-    /// Creates the budget of `config`, minus the memory of the decoders it pools, in whole KiB.
+    /// Creates the budget of `config`, minus the memory of the decoders it pools.
     pub(crate) fn new(config: &IngesterConfig) -> Self {
-        // Whole KiB, like the permits, so that a reservation of the whole tenant limit, rounded up
-        // to whole KiB, fits.
         let capacity = config
             .max_request_bytes
-            .saturating_sub(config.pooled_decoder_bytes())
-            / 1024
-            * 1024;
+            .saturating_sub(config.pooled_decoder_bytes());
         Self {
-            kib: Arc::new(Semaphore::new(capacity / 1024)),
             capacity,
-            tenant_limit: config.max_tenant_request_bytes.min(capacity) / 1024 * 1024,
-            tenants: Mutex::default(),
-            tenant_freed: Notify::new(),
+            tenant_limit: config.max_tenant_request_bytes.min(capacity),
+            state: Mutex::default(),
+            freed: Notify::new(),
             decodes: Arc::new(Semaphore::new(config.max_concurrent_decodes)),
             wait: config.queue_timeout,
         }
@@ -115,7 +128,6 @@ impl RequestBudget {
             budget: Arc::clone(self),
             tenant_id: tenant_id.to_owned(),
             bytes: 0,
-            permit: None,
         }
     }
 
@@ -132,60 +144,58 @@ impl RequestBudget {
         self.tenant_limit
     }
 
-    /// Bytes reserved by all requests, rounded up to whole KiB per request.
+    /// Bytes reserved by all requests.
     pub(crate) fn reserved_bytes(&self) -> usize {
-        (self.capacity / 1024 - self.kib.available_permits()) * 1024
+        self.lock().reserved
     }
 
-    /// Bytes reserved by all requests of `tenant_id`, rounded up to whole KiB per request.
+    /// Bytes reserved by all requests of `tenant_id`.
     #[cfg(test)]
     fn tenant_bytes(&self, tenant_id: &str) -> usize {
-        self.lock_tenants().get(tenant_id).copied().unwrap_or(0)
+        self.lock().tenants.get(tenant_id).copied().unwrap_or(0)
     }
 
-    fn lock_tenants(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
-        self.tenants.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> std::sync::MutexGuard<'_, BudgetState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Fails if `delta` more bytes would take the reservations of `tenant_id` past its limit.
-    fn check_tenant_bytes(&self, tenant_id: &str, delta: usize) -> Result<()> {
-        let used = self.lock_tenants().get(tenant_id).copied().unwrap_or(0);
-        self.tenant_room(tenant_id, used, delta)
-    }
-
-    /// Adds `delta` bytes to the reservations of `tenant_id`, unless that takes it past its limit.
-    fn add_tenant_bytes(&self, tenant_id: &str, delta: usize) -> Result<()> {
-        let mut tenants = self.lock_tenants();
-        let used = tenants.get(tenant_id).copied().unwrap_or(0);
-        self.tenant_room(tenant_id, used, delta)?;
-        tenants.insert(tenant_id.to_owned(), used + delta);
-        Ok(())
-    }
-
-    fn tenant_room(&self, tenant_id: &str, used: usize, delta: usize) -> Result<()> {
+    /// Takes `delta` more bytes for `tenant_id` if they fit both its share and the budget, and
+    /// otherwise takes nothing.
+    fn take(&self, tenant_id: &str, delta: usize) -> Result<()> {
+        let mut state = self.lock();
+        let used = state.tenants.get(tenant_id).copied().unwrap_or(0);
         if used.saturating_add(delta) > self.tenant_limit {
             return Err(Error::TenantRequestMemoryFull {
                 tenant_id: tenant_id.to_owned(),
                 limit: self.tenant_limit,
             });
         }
+        if state.reserved.saturating_add(delta) > self.capacity {
+            return Err(Error::RequestMemoryFull {
+                limit: self.capacity,
+            });
+        }
+        state.reserved += delta;
+        state.tenants.insert(tenant_id.to_owned(), used + delta);
         Ok(())
     }
 
-    fn sub_tenant_bytes(&self, tenant_id: &str, delta: usize) {
+    /// Returns `delta` bytes of `tenant_id`, and wakes the requests that wait for memory.
+    fn give_back(&self, tenant_id: &str, delta: usize) {
         if delta == 0 {
             return;
         }
         {
-            let mut tenants = self.lock_tenants();
-            if let Some(used) = tenants.get_mut(tenant_id) {
+            let mut state = self.lock();
+            state.reserved = state.reserved.saturating_sub(delta);
+            if let Some(used) = state.tenants.get_mut(tenant_id) {
                 *used = used.saturating_sub(delta);
                 if *used == 0 {
-                    tenants.remove(tenant_id);
+                    state.tenants.remove(tenant_id);
                 }
             }
         }
-        self.tenant_freed.notify_waiters();
+        self.freed.notify_waiters();
     }
 }
 
@@ -195,93 +205,44 @@ pub(crate) struct Reservation {
     budget: Arc<RequestBudget>,
     tenant_id: String,
     bytes: usize,
-    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Reservation {
     /// Changes the reservation to `bytes`. Shrinking never waits. Growing waits up to
-    /// [`IngesterConfig::queue_timeout`] in all for memory and, if the tenant would hold more than
+    /// [`IngesterConfig::queue_timeout`] for memory and, if the tenant would hold more than
     /// [`IngesterConfig::max_tenant_request_bytes`], for the tenant's other requests to return
     /// theirs. On failure the reservation is unchanged.
     pub(crate) async fn resize(&mut self, bytes: usize) -> Result<()> {
         let budget = Arc::clone(&self.budget);
-        let want_kib = bytes.div_ceil(1024);
-        let held_kib = self
-            .permit
-            .as_ref()
-            .map_or(0, OwnedSemaphorePermit::num_permits);
         if bytes <= self.bytes {
-            if want_kib < held_kib
-                && let Some(permit) = &mut self.permit
-                && let Some(excess) = permit.split(held_kib - want_kib)
-            {
-                drop(excess);
-            }
-            budget.sub_tenant_bytes(&self.tenant_id, (held_kib - want_kib) * 1024);
+            budget.give_back(&self.tenant_id, self.bytes - bytes);
             self.bytes = bytes;
             return Ok(());
         }
-
         let limit = budget.tenant_limit;
         if bytes > limit {
             return Err(Error::RequestTooLarge { bytes, limit });
         }
-        // What the tenant is charged, in whole KiB like the permits.
-        let delta = (want_kib - held_kib) * 1024;
-        let more_kib = want_kib - held_kib;
-        // `bytes` is at most the tenant limit, whose KiB fit in a `u32` on any real host.
-        let Ok(more_kib) = u32::try_from(more_kib) else {
-            return Err(Error::RequestTooLarge { bytes, limit });
-        };
+        let delta = bytes - self.bytes;
         let deadline = tokio::time::Instant::now() + budget.wait;
-        // Take the tenant's bytes only once the memory is acquired: nothing may change before an
-        // `await`, which is dropped if the client goes away.
+        // Bytes are taken without an `await` in between, so that dropping this future, when the
+        // client goes away, never leaves any taken.
         loop {
-            // Listen before looking, so that memory the tenant's requests return in between
-            // wakes this one.
-            let freed = budget.tenant_freed.notified();
+            // Listen before looking, so that memory returned in between wakes this one.
+            let freed = budget.freed.notified();
             let mut freed = std::pin::pin!(freed);
             freed.as_mut().enable();
-            if let Err(e) = budget.check_tenant_bytes(&self.tenant_id, delta) {
-                if tokio::time::timeout_at(deadline, freed).await.is_err() {
-                    return Err(e);
+            match budget.take(&self.tenant_id, delta) {
+                Ok(()) => {
+                    self.bytes = bytes;
+                    return Ok(());
                 }
-                continue;
-            }
-            let more = if more_kib == 0 {
-                None
-            } else {
-                let acquired = tokio::time::timeout_at(
-                    deadline,
-                    Arc::clone(&budget.kib).acquire_many_owned(more_kib),
-                )
-                .await;
-                match acquired {
-                    Ok(Ok(more)) => Some(more),
-                    Ok(Err(_)) | Err(_) => {
-                        return Err(Error::RequestMemoryFull {
-                            limit: budget.capacity,
-                        });
+                Err(e) => {
+                    if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                        return Err(e);
                     }
                 }
-            };
-            // Other requests of the tenant may have taken its room while this one waited.
-            // Dropping `more` then returns the memory, and this one waits for the tenant again.
-            if let Err(e) = budget.add_tenant_bytes(&self.tenant_id, delta) {
-                drop(more);
-                if tokio::time::timeout_at(deadline, freed).await.is_err() {
-                    return Err(e);
-                }
-                continue;
             }
-            if let Some(more) = more {
-                match &mut self.permit {
-                    Some(permit) => permit.merge(more),
-                    None => self.permit = Some(more),
-                }
-            }
-            self.bytes = bytes;
-            return Ok(());
         }
     }
 
@@ -294,16 +255,16 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        // The tenant is charged for the permits.
-        let kib = self
-            .permit
-            .as_ref()
-            .map_or(0, OwnedSemaphorePermit::num_permits);
-        self.budget.sub_tenant_bytes(&self.tenant_id, kib * 1024);
+        self.budget.give_back(&self.tenant_id, self.bytes);
     }
 }
 
 /// What decoding one request may use, and the memory reserved for it.
+///
+/// Decompressed bytes and expanded labels are limits the decoder enforces, so the memory reserved
+/// for them is what the request may use at most. The memory of staged samples and of the batch is
+/// an estimate the decoder does not enforce, so it is the first to be cut down when the request has
+/// little room, and a request is never rejected for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DecodeReservation {
     /// Limits the decoder enforces, so that the request cannot use more than was reserved for its
@@ -311,21 +272,29 @@ pub(crate) struct DecodeReservation {
     pub(crate) limits: DecodeLimits,
     /// Decompressed bytes reserved for.
     decoded: usize,
+    /// Bytes reserved for staged samples and the decoded batch, at most
+    /// [`BATCH_BYTES_PER_DECODED_BYTE`] per decompressed byte.
+    batch: usize,
     /// Memory reserved for decoding, on top of the body.
     pub(crate) bytes: usize,
+    /// Times the request is decoded with this reservation, counting this one.
+    decodes: usize,
 }
 
 impl DecodeReservation {
     /// Estimates what decoding `body` needs from the size its header declares, or, for zstd, from
-    /// the size of the body, within the `room` bytes the request may still reserve.
+    /// the size of the body and the header of its first frame, within the `room` bytes the request
+    /// may still reserve.
     ///
-    /// What is speculative, the decompressed size of zstd and the expanded labels, is cut down to
-    /// fit `room`, so that a request is not rejected for an estimate. If decoding hits a limit that
-    /// was cut down, [`widen`](Self::widen) grows it.
+    /// What is speculative, the batch, the decompressed size of zstd, and the expanded labels, is
+    /// cut down to fit `room`, so that a request is not rejected for an estimate. If decoding hits
+    /// a limit that was cut down, [`widen`](Self::widen) grows it. Only a Snappy request whose
+    /// declared size and least labels do not fit `room` fails, with 413, and so does one whose
+    /// declared size is over [`Rw2Config::max_decoded_bytes`].
     ///
-    /// A zstd request reserves at most half of `room` for its decompressed bytes, and the least
-    /// labels, so that it leaves room for the tenant's other requests and for widening whichever
-    /// limit it hits.
+    /// A zstd request reserves at most half of `room` for its decompressed bytes and batch, and
+    /// the least labels, so that it leaves room for the tenant's other requests and for widening
+    /// whichever limit it hits.
     pub(crate) fn estimate(
         config: &Rw2Config,
         encoding: Compression,
@@ -340,75 +309,113 @@ impl DecodeReservation {
             Some(_) => (0, max.max_decoded_bytes),
             // And it rejects a malformed or impossible Snappy header before it allocates.
             None if encoding == Compression::Snappy => (0, max.max_decoded_bytes),
-            None => {
-                let labels = least_labels(&max, room);
-                let decoded = body
-                    .len()
-                    .saturating_mul(ZSTD_EXPANSION)
-                    .min(max.max_decoded_bytes)
-                    .min(room / 2 / (1 + BATCH_BYTES_PER_DECODED_BYTE));
-                let decoded = apart(decoded, labels);
-                return Self::new(DecodeLimits::new(decoded, labels), decoded);
-            }
+            None => return Self::estimate_zstd(&max, body, room),
         };
-        let fits = room.saturating_sub(decoded.saturating_mul(1 + BATCH_BYTES_PER_DECODED_BYTE));
+        let after = room.saturating_sub(decoded);
+        let least = least_labels(&max, after);
+        let batch = decoded
+            .saturating_mul(BATCH_BYTES_PER_DECODED_BYTE)
+            .min(after.saturating_sub(least));
         let labels = decoded
             .saturating_mul(LABEL_BYTES_PER_DECODED_BYTE)
             .max(MIN_LABEL_BYTES)
             .min(max.max_expanded_label_bytes)
-            .min(fits);
+            .min(after.saturating_sub(batch));
         let labels = apart(labels, decoded_limit);
-        Self::new(DecodeLimits::new(decoded_limit, labels), decoded)
+        Self::new(DecodeLimits::new(decoded_limit, labels), decoded, batch, 1)
     }
 
-    fn new(limits: DecodeLimits, decoded: usize) -> Self {
+    fn estimate_zstd(max: &DecodeLimits, body: &[u8], room: usize) -> Self {
+        let labels = least_labels(max, room);
+        let expanded = body.len().saturating_mul(ZSTD_EXPANSION);
+        // The decoder counts the window of a frame as decompressed until the frame finishes, so
+        // a limit below the window and the content would fail however small the content.
+        let floor = match zstd_frame_sizes(body) {
+            // The decoder rejects a size over its limit before it allocates.
+            Some(ZstdFrameSizes {
+                content_bytes: Some(content),
+                ..
+            }) if content > max.max_decoded_bytes => {
+                let labels = apart(labels, max.max_decoded_bytes);
+                return Self::new(DecodeLimits::new(max.max_decoded_bytes, labels), 0, 0, 1);
+            }
+            Some(sizes) => sizes
+                .window_bytes
+                .saturating_add(sizes.content_bytes.unwrap_or(expanded)),
+            None => 0,
+        };
+        let decoded = expanded
+            .max(floor)
+            .min(max.max_decoded_bytes)
+            .min(room / 2 / (1 + BATCH_BYTES_PER_DECODED_BYTE));
+        let decoded = apart(decoded, labels);
+        Self::new(
+            DecodeLimits::new(decoded, labels),
+            decoded,
+            decoded * BATCH_BYTES_PER_DECODED_BYTE,
+            1,
+        )
+    }
+
+    fn new(limits: DecodeLimits, decoded: usize, batch: usize, decodes: usize) -> Self {
         let bytes = decoded
-            .saturating_mul(1 + BATCH_BYTES_PER_DECODED_BYTE)
+            .saturating_add(batch)
             .saturating_add(limits.max_expanded_label_bytes);
         Self {
             limits,
             decoded,
+            batch,
             bytes,
+            decodes,
         }
     }
 
     /// Returns a larger reservation if decoding failed with `error` only because it hit a limit
-    /// of this reservation that is tighter than `config`. The limit that was hit grows
-    /// [`WIDEN_FACTOR`] times, up to `config` and to what fits into `room` bytes. Growing the
-    /// decompressed bytes may give back labels down to the least, because decoding did not reach
-    /// them. Returns `None` if it cannot grow, so that the request fails with `error`.
+    /// of this reservation that is tighter than `config`, and the request has been decoded fewer
+    /// than [`MAX_DECODES`] times. The limit that was hit grows [`WIDEN_FACTOR`] times, up to
+    /// `config` and to what fits into `room` bytes. Growing the decompressed bytes may give back
+    /// labels down to the least, because decoding did not reach them, and growing either may cut
+    /// down the batch. Returns `None` if it cannot grow, so that the request fails with `error`.
     pub(crate) fn widen(&self, config: &Rw2Config, error: &Error, room: usize) -> Option<Self> {
         let Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit }) = error else {
             return None;
         };
+        if self.decodes >= MAX_DECODES {
+            return None;
+        }
         let max = config.decode_limits();
         let mut limits = self.limits;
         let mut decoded = self.decoded;
+        let batch;
         let grow = |current: usize, max: usize| current.saturating_mul(WIDEN_FACTOR).min(max);
         // The two limits are never equal, see `apart`, so `limit` names the one that was hit.
         if *limit == limits.max_decoded_bytes && limits.max_decoded_bytes < max.max_decoded_bytes {
             // Decoding stopped while decompressing, before it expanded any labels, so the labels
             // reserved so far are a guess: give decompressed bytes all the room down to the least
-            // labels, and keep the labels that are left.
+            // labels, then the batch, and keep the labels that are left.
             let least = least_labels(&max, room).min(limits.max_expanded_label_bytes);
-            let fits = room.saturating_sub(least) / (1 + BATCH_BYTES_PER_DECODED_BYTE);
+            let fits = room.saturating_sub(least);
             // Grow from at least one byte, so that a limit of zero grows too.
             let grown = grow(decoded.max(1), max.max_decoded_bytes).min(fits);
+            let grown_batch = grown
+                .saturating_mul(BATCH_BYTES_PER_DECODED_BYTE)
+                .min(fits - grown);
             let labels = limits
                 .max_expanded_label_bytes
-                .min(room.saturating_sub(grown.saturating_mul(1 + BATCH_BYTES_PER_DECODED_BYTE)));
+                .min(room.saturating_sub(grown.saturating_add(grown_batch)));
             let grown = apart(grown, labels);
             if grown <= limits.max_decoded_bytes {
                 return None;
             }
             decoded = grown;
+            batch = grown_batch;
             limits.max_decoded_bytes = grown;
             limits.max_expanded_label_bytes = labels;
         } else if *limit == limits.max_expanded_label_bytes
             && limits.max_expanded_label_bytes < max.max_expanded_label_bytes
         {
-            let fits =
-                room.saturating_sub(decoded.saturating_mul(1 + BATCH_BYTES_PER_DECODED_BYTE));
+            // Labels are a limit the decoder enforces, so they may take the room of the batch.
+            let fits = room.saturating_sub(decoded);
             let labels = apart(
                 grow(
                     limits.max_expanded_label_bytes,
@@ -420,11 +427,12 @@ impl DecodeReservation {
             if labels <= limits.max_expanded_label_bytes {
                 return None;
             }
+            batch = self.batch.min(fits - labels);
             limits.max_expanded_label_bytes = labels;
         } else {
             return None;
         }
-        Some(Self::new(limits, decoded))
+        Some(Self::new(limits, decoded, batch, self.decodes + 1))
     }
 }
 
@@ -548,43 +556,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn small_reservations_count_as_whole_kib_against_the_tenant() {
+    async fn reservations_count_exact_bytes() {
         let budget = budget(1 << 20, 512 << 10);
-        // Each takes a whole KiB of the budget, so it counts as one against the tenant too.
         let mut held = Vec::new();
         for _ in 0..512 {
             let mut a = budget.reservation("a");
             a.resize(1).await.unwrap();
             held.push(a);
         }
-        assert_eq!(budget.tenant_bytes("a"), 512 << 10);
-        let mut a = budget.reservation("a");
-        assert!(matches!(
-            a.resize(1).await,
-            Err(Error::TenantRequestMemoryFull { .. })
-        ));
-        // Other tenants still get the rest.
-        let mut b = budget.reservation("b");
-        b.resize(512 << 10).await.unwrap();
-        drop(b);
-
-        // Growing within a KiB charges nothing more, and shrinking returns only whole KiB.
+        assert_eq!(budget.tenant_bytes("a"), 512);
+        assert_eq!(budget.reserved_bytes(), 512);
         let mut c = budget.reservation("c");
-        c.resize(1).await.unwrap();
-        c.resize(1024).await.unwrap();
-        assert_eq!(budget.tenant_bytes("c"), 1024);
         c.resize(1025).await.unwrap();
         c.resize(1024).await.unwrap();
         assert_eq!(budget.tenant_bytes("c"), 1024);
         drop((held, c));
         assert_eq!(budget.tenant_bytes("a"), 0);
-        assert_eq!(budget.tenant_bytes("c"), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_tenant_limit_is_whole_kib() {
-        let budget = budget(1 << 20, (512 << 10) + 512);
-        assert_eq!(budget.tenant_limit(), 512 << 10);
+    async fn a_large_waiter_does_not_hold_up_smaller_requests() {
+        let budget = budget(1 << 20, 1 << 20);
+        let mut a = budget.reservation("a");
+        a.resize(600 << 10).await.unwrap();
+        // A request that needs more than is free waits.
+        let waiter = tokio::spawn({
+            let budget = Arc::clone(&budget);
+            async move {
+                let mut big = budget.reservation("big");
+                big.resize(800 << 10).await.map(|()| big)
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished());
+        // Requests of other tenants that fit what is free still get it at once.
+        let mut small = budget.reservation("small");
+        let started = tokio::time::Instant::now();
+        small.resize(100 << 10).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        drop((a, small));
+        let big = waiter
+            .await
+            .unwrap()
+            .expect("admitted once memory is freed");
+        assert_eq!(big.bytes(), 800 << 10);
     }
 
     #[tokio::test(start_paused = true)]
@@ -620,16 +636,6 @@ mod tests {
         drop(a);
         assert_eq!(budget.reserved_bytes(), 0);
         b.resize(1 << 20).await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_tenant_can_reserve_its_whole_limit_of_a_capacity_in_part_kib() {
-        let budget = budget((1 << 20) + 512, (1 << 20) + 512);
-        let mut a = budget.reservation("a");
-        let limit = budget.tenant_limit();
-        assert_eq!(limit, 1 << 20);
-        a.resize(limit).await.unwrap();
-        assert_eq!(budget.reserved_bytes(), limit);
     }
 
     #[tokio::test(start_paused = true)]
@@ -714,7 +720,12 @@ mod tests {
                 5 * 64_000 + 2 * MIN_LABEL_BYTES,
             )
             .unwrap();
-        assert_eq!(capped.limits.max_expanded_label_bytes, 2 * MIN_LABEL_BYTES);
+        // Labels the decoder reached take the room of the batch.
+        assert_eq!(
+            capped.limits.max_expanded_label_bytes,
+            4 * 64_000 + 2 * MIN_LABEL_BYTES
+        );
+        assert_eq!(capped.bytes, 5 * 64_000 + 2 * MIN_LABEL_BYTES);
         assert!(
             capped
                 .widen(&config, &too_large(2 * MIN_LABEL_BYTES), capped.bytes)
@@ -833,7 +844,7 @@ mod tests {
         let estimate = DecodeReservation::estimate(&config, Compression::Zstd, &[0; 1000], room);
         assert_eq!(estimate.limits.max_decoded_bytes, 0);
         let wide = estimate.widen(&config, &too_large(0), room).unwrap();
-        assert_eq!(wide.limits.max_decoded_bytes, 1);
+        assert!(wide.limits.max_decoded_bytes > 0);
         assert!(wide.bytes <= room);
     }
 
@@ -863,5 +874,77 @@ mod tests {
             .unwrap();
         assert_eq!(wider.limits.max_expanded_label_bytes, 4 * MIN_LABEL_BYTES);
         assert_eq!(wider.limits.max_decoded_bytes, MIN_LABEL_BYTES - 1);
+    }
+
+    #[test]
+    fn large_snappy_requests_fit_the_tenant_share() {
+        let config = Rw2Config::default();
+        let max = config.decode_limits();
+        // The share of one tenant with the default 1 GiB of memory.
+        let share = 128 << 20;
+        // Close to the most a Snappy request may declare, five times the share with its batch.
+        let raw: Vec<u8> = (0..max.max_decoded_bytes - (1 << 20))
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3])
+            .collect();
+        let snappy = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+        let room = share - snappy.len();
+        let estimate = DecodeReservation::estimate(&config, Compression::Snappy, &snappy, room);
+        assert_eq!(estimate.decoded, raw.len());
+        assert_eq!(estimate.limits.max_decoded_bytes, max.max_decoded_bytes);
+        assert!(estimate.bytes <= room, "{} > {room}", estimate.bytes);
+        assert!(estimate.limits.max_expanded_label_bytes >= MIN_LABEL_BYTES);
+        // The batch is what gives way.
+        assert!(estimate.batch < raw.len() * BATCH_BYTES_PER_DECODED_BYTE);
+    }
+
+    #[test]
+    fn zstd_estimates_cover_the_window_of_the_first_frame() {
+        let config = Rw2Config::default();
+        // A small body whose first frame declares an 8 MiB window and no content size.
+        let mut body = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x00, // FHD: Single_Segment=0, no FCS
+            0x68, // Window_Descriptor: 8 MiB
+        ];
+        body.resize(1000, 0);
+        let estimate = DecodeReservation::estimate(&config, Compression::Zstd, &body, usize::MAX);
+        assert_eq!(estimate.limits.max_decoded_bytes, (8 << 20) + 16_000);
+
+        // A declared content size over the limit is rejected at once, not widened.
+        let mut over = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0xe0, // FHD: Single_Segment=1, 8-byte FCS
+        ];
+        over.extend_from_slice(&(64u64 << 20).to_le_bytes());
+        let estimate = DecodeReservation::estimate(&config, Compression::Zstd, &over, usize::MAX);
+        let max = config.decode_limits().max_decoded_bytes;
+        assert_eq!(estimate.limits.max_decoded_bytes, max);
+        let too_large =
+            Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit: max });
+        assert!(estimate.widen(&config, &too_large, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn a_request_is_decoded_at_most_max_decodes_times() {
+        let config = Rw2Config::default();
+        let too_large =
+            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
+        let mut decode =
+            DecodeReservation::estimate(&config, Compression::Zstd, &[0; 1000], usize::MAX);
+        let mut decodes = 1;
+        // Alternate the two limits, so that neither reaches the config before the cap.
+        loop {
+            let hit = if decodes % 2 == 0 {
+                decode.limits.max_expanded_label_bytes
+            } else {
+                decode.limits.max_decoded_bytes
+            };
+            let Some(next) = decode.widen(&config, &too_large(hit), usize::MAX) else {
+                break;
+            };
+            decode = next;
+            decodes += 1;
+        }
+        assert_eq!(decodes, MAX_DECODES);
     }
 }

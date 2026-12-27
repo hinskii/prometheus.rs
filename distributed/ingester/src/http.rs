@@ -73,11 +73,12 @@ impl AppState {
 ///    Write 2.0 written-count headers, zero unless samples were written. Then its other headers
 ///    are checked, and it returns 400 for malformed ones, 503 while the ingester shuts down or the
 ///    tenant's samples wait too long for a part, and 429 if memory or local parts are full.
-/// 2. It returns 413 for a `Content-Length` over [`Rw2Config::max_compressed_bytes`].
+/// 2. It returns 413 for a `Content-Length` over [`Rw2Config::max_compressed_bytes`] or over what
+///    one tenant may hold.
 /// 3. Its body is read within [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout),
 ///    reserving its memory from
-///    [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes): all of its
-///    `Content-Length` before reading it, or, without one, more as it arrives.
+///    [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes) as it
+///    arrives.
 /// 4. It reserves the memory that decoding is expected to use, then takes one of
 ///    [`IngesterConfig::max_concurrent_decodes`](crate::IngesterConfig::max_concurrent_decodes)
 ///    slots, and is decoded and committed on a blocking thread.
@@ -213,9 +214,16 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
     if headers.content_length.is_some_and(|len| len > max_body) {
         return error_response(&IngestError::PayloadTooLarge { limit: max_body }.into());
     }
+    // A body larger than one tenant may hold can never be admitted.
+    let tenant_limit = ingester.requests().tenant_limit();
+    if let Some(bytes) = headers.content_length.filter(|&len| len > tenant_limit) {
+        return error_response(&Error::RequestTooLarge {
+            bytes,
+            limit: tenant_limit,
+        });
+    }
 
-    // Reserve the body before reading it: all of it if its length is known, and otherwise as it
-    // arrives.
+    // Reserve the body as it arrives, so that a slow client holds only what it sent.
     let mut reservation = ingester.requests().reservation(&headers.tenant_id);
     let read = read_body(body, headers.content_length, max_body, &mut reservation);
     let body = match tokio::time::timeout(config.body_timeout, read).await {
@@ -224,10 +232,7 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
         Err(_) => return error_response(&Error::BodyTimeout(config.body_timeout)),
     };
 
-    let room = ingester
-        .requests()
-        .tenant_limit()
-        .saturating_sub(body.len());
+    let room = tenant_limit.saturating_sub(body.len());
     let mut decode = DecodeReservation::estimate(&config.rw2, headers.encoding, &body, room);
     loop {
         if let Err(e) = reservation
@@ -274,29 +279,39 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
             Ok(written) => return written_response(written),
             Err(e) => match decode.widen(&config.rw2, &e, room) {
                 // The request needs more memory than estimated. Decode it again with more
-                // reserved.
-                Some(wider) => decode = wider,
+                // reserved, but first return what it holds beyond its body: two requests of a
+                // tenant that each hold part of its share and wait for more would otherwise wait
+                // for each other until both time out.
+                Some(wider) => {
+                    if let Err(e) = reservation.resize(body.len()).await {
+                        return error_response(&e);
+                    }
+                    decode = wider;
+                }
                 None => return error_response(&e),
             },
         }
     }
 }
 
-/// Size of the pieces that a body without a length is read into, see [`read_body`].
+/// Size of the pieces that a body without a length is read into, and of the steps in which the
+/// memory of any body is reserved as it arrives, see [`read_body`].
 const BODY_CHUNK_BYTES: usize = 64 << 10;
 
 /// Reads `body` into one buffer of at most `limit` bytes, whose memory `reservation` holds.
 ///
-/// With a `content_length`, the buffer is reserved and allocated for it up front, and frames are
-/// copied into it as they arrive. Without one, as for chunked HTTP/1.1 or HTTP/2 bodies, frames
-/// are copied into pieces of [`BODY_CHUNK_BYTES`] as they arrive and the reservation grows by one
-/// piece at a time, so that a small body does not hold the whole limit. Frames are not kept: each
-/// may hold on to the much larger read buffer it was cut from, and a body sent in tiny frames would
-/// otherwise cost a handle per byte. A body of one piece is returned as it is. One of several
-/// pieces is copied into one buffer at the end, while the pieces are still held, so that needs
-/// twice its size reserved for a moment: such a body over half of
-/// [`IngesterConfig::max_tenant_request_bytes`](crate::IngesterConfig::max_tenant_request_bytes)
-/// returns 413. Either way, the reservation is the body's size once this returns.
+/// Memory is reserved as bytes arrive, in steps of [`BODY_CHUNK_BYTES`], never before, so that a
+/// client that sends a large `Content-Length` and then trickles its body holds only what it sent.
+///
+/// With a `content_length`, the buffer is allocated for it up front and frames are copied into it
+/// as they arrive. A large allocation is mapped lazily, so its untouched part takes no memory
+/// until it is written. Without one, as for chunked HTTP/1.1 or HTTP/2 bodies, frames are copied
+/// into pieces of [`BODY_CHUNK_BYTES`] as they arrive. Frames are not kept: each may hold on to the
+/// much larger read buffer it was cut from, and a body sent in tiny frames would otherwise cost a
+/// handle per byte. A body of one piece is returned as it is. One of several pieces is copied into
+/// one buffer at the end, each piece freed once it is copied, so that the pieces and the part of
+/// the buffer written so far never take much more than the body. Either way, the reservation is
+/// the body's size once this returns.
 async fn read_body(
     mut body: Body,
     content_length: Option<usize>,
@@ -307,8 +322,8 @@ async fn read_body(
     let mut buf = Vec::new();
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut len = 0usize;
+    let mut reserved = 0usize;
     if let Some(content_length) = content_length {
-        reservation.resize(content_length).await?;
         buf.reserve_exact(content_length);
     }
     while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
@@ -319,11 +334,19 @@ async fn read_body(
         if data.len() > limit - len {
             return Err(IngestError::PayloadTooLarge { limit }.into());
         }
-        len += data.len();
         if content_length.is_some() {
+            if len + data.len() > reserved {
+                reserved = (len + data.len())
+                    .div_ceil(BODY_CHUNK_BYTES)
+                    .saturating_mul(BODY_CHUNK_BYTES)
+                    .min(limit);
+                reservation.resize(reserved).await?;
+            }
+            len += data.len();
             buf.extend_from_slice(&data);
             continue;
         }
+        len += data.len();
         let mut data = &data[..];
         while !data.is_empty() {
             let full = chunks
@@ -354,9 +377,8 @@ async fn read_body(
         reservation.resize(chunk.len()).await?;
         return Ok(Bytes::from(chunk));
     }
-    // The pieces are held until they are copied over.
-    let held = chunks.len() * BODY_CHUNK_BYTES;
-    reservation.resize(held.saturating_add(len)).await?;
+    // The pieces are reserved. Each is freed once copied, so the pieces left and the part of the
+    // buffer written so far stay within that, and the rest of the buffer is not yet touched.
     let mut buf = Vec::with_capacity(len);
     for chunk in chunks {
         buf.extend_from_slice(&chunk);

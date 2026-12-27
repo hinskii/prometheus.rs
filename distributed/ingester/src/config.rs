@@ -64,12 +64,13 @@ pub struct IngesterConfig {
     /// Memory of write requests that are being read and decoded, together. Includes the pooled
     /// decoders, [`DECODER_RETAINED_BYTES`] each for [`max_concurrent_decodes`] of them.
     ///
-    /// A request reserves its compressed size before its body is read, and the memory decoding it
-    /// is expected to use before it is decoded, estimated from the decompressed size its header
+    /// A request reserves its compressed size as its body arrives, and the memory decoding it is
+    /// expected to use before it is decoded, estimated from the decompressed size its header
     /// declares. The decoder rejects requests whose decompressed bytes or expanded labels would
     /// exceed what was reserved; such a request is decoded again with four times as much reserved,
     /// up to [`Rw2Config::max_decoded_bytes`], [`Rw2Config::max_expanded_label_bytes`], and
-    /// [`max_tenant_request_bytes`](Self::max_tenant_request_bytes).
+    /// [`max_tenant_request_bytes`](Self::max_tenant_request_bytes), and at most eight times in
+    /// all.
     /// A request that cannot reserve its memory within [`queue_timeout`] returns 429.
     ///
     /// [`max_concurrent_decodes`]: Self::max_concurrent_decodes
@@ -77,7 +78,8 @@ pub struct IngesterConfig {
     pub max_request_bytes: usize,
     /// Part of [`max_request_bytes`](Self::max_request_bytes) that the requests of one tenant may
     /// hold together, so that a few slow or large requests of one tenant cannot block all others.
-    /// A request that needs more than this on its own returns 413.
+    /// A request that needs more than this on its own returns 413: one whose body and declared
+    /// decompressed size, plus the least room for labels, do not fit.
     pub max_tenant_request_bytes: usize,
     /// Most requests that are decoded and committed at the same time. Decoding is CPU-bound, so
     /// more requests than cores do not add throughput. Requests take a slot only after their body

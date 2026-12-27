@@ -67,21 +67,24 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
      written. Then the other headers are checked: a repeated or malformed `X-Prom-Tenant` or a
      malformed `Content-Length` returns 400, a shutting-down ingester 503, and full memory or
      local parts 429, all before the body is read.
-  2. The request reserves its `Content-Length` from the request memory before reading the body,
-     or, without one, reserves each frame as it arrives, up to the 32MiB body limit. A body of
-     several frames is then copied into one buffer, which needs twice its size for a moment. One
-     tenant may hold half of the request memory, so a few slow or large requests of one tenant
-     cannot block the others. Requests of a tenant that holds its half wait for its other
-     requests to return memory, like requests wait for the request memory.
+  2. The request reserves its body from the request memory as it arrives, in 64KiB steps, up to
+     its `Content-Length` and the 32MiB body limit, so a client that trickles its body holds only
+     what it sent. A body of several frames without a length is then copied into one buffer,
+     freeing each frame as it is copied. One tenant may hold half of the request memory, so a few
+     slow or large requests of one tenant cannot block the others. Requests of a tenant that
+     holds its half wait for its other requests to return memory, like requests wait for the
+     request memory. Memory goes to whichever waiting request fits first, so a large request that
+     waits never holds up smaller ones.
   3. The body must arrive within 30s, or the request returns 503 and frees its memory.
   4. The request reserves what decoding is expected to use, estimated from the decompressed size
-     its Snappy header declares, or for zstd from its size, and cut down to what its tenant has
-     left. A zstd request reserves up front at most half of that for its decompressed bytes, plus
+     its Snappy header declares, or for zstd from its size and the window of its first frame, and
+     cut down to what its tenant has left, the estimate of the decoded batch first. A zstd request reserves up front at most half of that for its decompressed bytes, plus
      up to 1MiB of expanded labels, so all of it when the tenant has 2MiB or less left. Then it
      takes a decode slot: there is one per core, but the pooled decoders, 4MiB each, take at most
      a quarter of the request memory, so 16 slots with the default 1GiB of memory.
      The decoder rejects requests whose decompressed bytes or expanded labels outgrow what was
-     reserved, and they are decoded again with four times as much reserved.
+     reserved, and they are decoded again with four times as much reserved, after returning what
+     they held beyond their body, at most eight times in all.
 
   Waiting for memory, also for the tenant's half of it, or for a decode slot ends after 1s with
   429. A request that needs more memory than one tenant may hold returns 413.
