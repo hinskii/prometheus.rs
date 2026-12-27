@@ -502,17 +502,14 @@ mod tests {
         send.send(frames.next().unwrap()).await.unwrap();
         let mut acks = client.do_put(request).await.unwrap().into_inner();
 
-        // The largest frame, before the batch frame arrives. Reservations are whole KiB.
-        let max_frame =
-            (ingester.config().flight_batch_bytes() + FLIGHT_FRAME_OVERHEAD).div_ceil(1024) * 1024;
+        // The largest frame, before the batch frame arrives.
+        let max_frame = ingester.config().flight_batch_bytes() + FLIGHT_FRAME_OVERHEAD;
         reserved(&ingester, max_frame).await;
 
         // The frame itself, while its batch waits to be committed.
         let frame = frames.next().unwrap();
         let frame_bytes =
-            (frame.data_header.len() + frame.data_body.len() + frame.app_metadata.len())
-                .div_ceil(1024)
-                * 1024;
+            frame.data_header.len() + frame.data_body.len() + frame.app_metadata.len();
         send.send(frame).await.unwrap();
         reserved(&ingester, frame_bytes).await;
 
@@ -651,9 +648,7 @@ mod tests {
         let config = ingester.config();
         let capacity = config
             .max_request_bytes
-            .saturating_sub(config.pooled_decoder_bytes())
-            / 1024
-            * 1024;
+            .saturating_sub(config.pooled_decoder_bytes());
         let limit = requests.tenant_limit();
         let mut hogs = Vec::new();
         for (tenant_id, bytes) in [("hog-a", limit), ("hog-b", capacity - limit)] {
