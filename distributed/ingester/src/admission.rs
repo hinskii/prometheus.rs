@@ -17,16 +17,17 @@
 //! A request first reserves its compressed size, before its body is read, and then the memory that
 //! decoding it is expected to use, before it is decoded. Both come out of one byte budget,
 //! [`IngesterConfig::max_request_bytes`], of which one tenant may hold at most
-//! [`IngesterConfig::max_tenant_request_bytes`]. A request that cannot get its bytes or a decode
-//! slot within [`IngesterConfig::queue_timeout`] is rejected with 429, so that a burst or a few
-//! slow clients make other requests fail fast instead of piling up.
+//! [`IngesterConfig::max_tenant_request_bytes`]. A request that cannot get its bytes, within the
+//! budget and within its tenant's share, or a decode slot within
+//! [`IngesterConfig::queue_timeout`] is rejected with 429, so that a burst or a few slow clients
+//! make other requests fail fast instead of piling up.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use prometheus_ingest::{Compression, DecodeLimits, Rw2Config, decoded_len_hint};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::{Error, IngesterConfig, Result};
 
@@ -78,6 +79,9 @@ pub(crate) struct RequestBudget {
     /// holds, so that many small reservations cannot take more of `kib` than of the tenant's
     /// limit. Tenants without reservations are removed.
     tenants: Mutex<HashMap<String, usize>>,
+    /// Woken whenever a tenant's reservations shrink, for requests that wait for their tenant's
+    /// share.
+    tenant_freed: Notify,
     /// Slots of requests being decoded and committed.
     decodes: Arc<Semaphore>,
     /// Longest wait for memory or a decode slot.
@@ -99,6 +103,7 @@ impl RequestBudget {
             capacity,
             tenant_limit: config.max_tenant_request_bytes.min(capacity) / 1024 * 1024,
             tenants: Mutex::default(),
+            tenant_freed: Notify::new(),
             decodes: Arc::new(Semaphore::new(config.max_concurrent_decodes)),
             wait: config.queue_timeout,
         }
@@ -171,13 +176,16 @@ impl RequestBudget {
         if delta == 0 {
             return;
         }
-        let mut tenants = self.lock_tenants();
-        if let Some(used) = tenants.get_mut(tenant_id) {
-            *used = used.saturating_sub(delta);
-            if *used == 0 {
-                tenants.remove(tenant_id);
+        {
+            let mut tenants = self.lock_tenants();
+            if let Some(used) = tenants.get_mut(tenant_id) {
+                *used = used.saturating_sub(delta);
+                if *used == 0 {
+                    tenants.remove(tenant_id);
+                }
             }
         }
+        self.tenant_freed.notify_waiters();
     }
 }
 
@@ -192,9 +200,9 @@ pub(crate) struct Reservation {
 
 impl Reservation {
     /// Changes the reservation to `bytes`. Shrinking never waits. Growing waits up to
-    /// [`IngesterConfig::queue_timeout`] for memory, and fails at once if the tenant would hold
-    /// more than [`IngesterConfig::max_tenant_request_bytes`]. On failure the reservation is
-    /// unchanged.
+    /// [`IngesterConfig::queue_timeout`] in all for memory and, if the tenant would hold more than
+    /// [`IngesterConfig::max_tenant_request_bytes`], for the tenant's other requests to return
+    /// theirs. On failure the reservation is unchanged.
     pub(crate) async fn resize(&mut self, bytes: usize) -> Result<()> {
         let budget = Arc::clone(&self.budget);
         let want_kib = bytes.div_ceil(1024);
@@ -220,43 +228,61 @@ impl Reservation {
         }
         // What the tenant is charged, in whole KiB like the permits.
         let delta = (want_kib - held_kib) * 1024;
-        // Fail at once if the tenant has no room, but take its bytes only once the memory is
-        // acquired: nothing may change before the `await`, which is dropped if the client goes
-        // away.
-        budget.check_tenant_bytes(&self.tenant_id, delta)?;
         let more_kib = want_kib - held_kib;
-        let more = if more_kib == 0 {
-            None
-        } else {
-            // `bytes` is at most the tenant limit, whose KiB fit in a `u32` on any real host.
-            let Ok(more_kib) = u32::try_from(more_kib) else {
-                return Err(Error::RequestTooLarge { bytes, limit });
+        // `bytes` is at most the tenant limit, whose KiB fit in a `u32` on any real host.
+        let Ok(more_kib) = u32::try_from(more_kib) else {
+            return Err(Error::RequestTooLarge { bytes, limit });
+        };
+        let deadline = tokio::time::Instant::now() + budget.wait;
+        // Take the tenant's bytes only once the memory is acquired: nothing may change before an
+        // `await`, which is dropped if the client goes away.
+        loop {
+            // Listen before looking, so that memory the tenant's requests return in between
+            // wakes this one.
+            let freed = budget.tenant_freed.notified();
+            let mut freed = std::pin::pin!(freed);
+            freed.as_mut().enable();
+            if let Err(e) = budget.check_tenant_bytes(&self.tenant_id, delta) {
+                if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                    return Err(e);
+                }
+                continue;
+            }
+            let more = if more_kib == 0 {
+                None
+            } else {
+                let acquired = tokio::time::timeout_at(
+                    deadline,
+                    Arc::clone(&budget.kib).acquire_many_owned(more_kib),
+                )
+                .await;
+                match acquired {
+                    Ok(Ok(more)) => Some(more),
+                    Ok(Err(_)) | Err(_) => {
+                        return Err(Error::RequestMemoryFull {
+                            limit: budget.capacity,
+                        });
+                    }
+                }
             };
-            let acquired = tokio::time::timeout(
-                budget.wait,
-                Arc::clone(&budget.kib).acquire_many_owned(more_kib),
-            )
-            .await;
-            match acquired {
-                Ok(Ok(more)) => Some(more),
-                Ok(Err(_)) | Err(_) => {
-                    return Err(Error::RequestMemoryFull {
-                        limit: budget.capacity,
-                    });
+            // Other requests of the tenant may have taken its room while this one waited.
+            // Dropping `more` then returns the memory, and this one waits for the tenant again.
+            if let Err(e) = budget.add_tenant_bytes(&self.tenant_id, delta) {
+                drop(more);
+                if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                    return Err(e);
+                }
+                continue;
+            }
+            if let Some(more) = more {
+                match &mut self.permit {
+                    Some(permit) => permit.merge(more),
+                    None => self.permit = Some(more),
                 }
             }
-        };
-        // Other requests of the tenant may have taken its room while this one waited. Dropping
-        // `more` then returns the memory.
-        budget.add_tenant_bytes(&self.tenant_id, delta)?;
-        if let Some(more) = more {
-            match &mut self.permit {
-                Some(permit) => permit.merge(more),
-                None => self.permit = Some(more),
-            }
+            self.bytes = bytes;
+            return Ok(());
         }
-        self.bytes = bytes;
-        Ok(())
     }
 
     /// Bytes reserved.
@@ -478,6 +504,47 @@ mod tests {
             big.resize(600 << 10).await,
             Err(Error::RequestTooLarge { .. })
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_the_tenants_share_until_the_queue_timeout() {
+        let budget = budget(1 << 20, 512 << 10);
+        let mut a1 = budget.reservation("a");
+        a1.resize(400 << 10).await.unwrap();
+
+        // The tenant's share is taken, though the budget is not: wait for the tenant.
+        let waiter = tokio::spawn({
+            let budget = Arc::clone(&budget);
+            async move {
+                let mut a2 = budget.reservation("a");
+                a2.resize(200 << 10).await.map(|()| a2)
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !waiter.is_finished(),
+            "a request over its tenant's share waits"
+        );
+        // Shrinking returns enough of the share.
+        a1.resize(300 << 10).await.unwrap();
+        let a2 = waiter
+            .await
+            .unwrap()
+            .expect("admitted once the tenant has room");
+        assert_eq!(a2.bytes(), 200 << 10);
+        assert_eq!(budget.tenant_bytes("a"), 500 << 10);
+
+        // Without room, it fails after the queue timeout, not at once.
+        let started = tokio::time::Instant::now();
+        let mut a3 = budget.reservation("a");
+        assert!(matches!(
+            a3.resize(100 << 10).await,
+            Err(Error::TenantRequestMemoryFull { .. })
+        ));
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert_eq!(a3.bytes(), 0);
+        assert_eq!(budget.tenant_bytes("a"), 500 << 10);
+        assert_eq!(budget.reserved_bytes(), 500 << 10);
     }
 
     #[tokio::test(start_paused = true)]

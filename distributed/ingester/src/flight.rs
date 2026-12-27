@@ -315,9 +315,11 @@ impl FlightService for FlightIngest {
         };
         // Batches of any hot labels are accepted, so that `prom-router` and the ingester need not
         // agree on them: the tables read the hot labels of each batch from its schema.
+        // A stream that names no tenant writes to the configured default tenant, like HTTP.
         let decoder =
             IngestStreamDecoder::new(ingester.config().flight_batch_bytes(), None, header_tenant)
-                .map_err(|e| e.grpc_status())?;
+                .map_err(|e| e.grpc_status())?
+                .with_default_tenant(ingester.config().default_tenant_id.clone());
         let state = (
             PutStream {
                 frames: request.into_inner(),
@@ -416,6 +418,212 @@ mod tests {
             .push_series("up", [("job", "api")], [Sample::new(1_000, 1.0)])
             .unwrap();
         builder.finish().unwrap().batch
+    }
+
+    /// An ingester serving Flight on a free local port, and a client of it.
+    async fn start(
+        name: &str,
+        configure: impl FnOnce(&mut IngesterConfig),
+    ) -> (
+        Arc<Ingester>,
+        arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
+        tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "prom-ingester-flight-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = IngesterConfig::new(&dir);
+        configure(&mut config);
+        let ingester = Arc::new(Ingester::open(config).unwrap());
+        let state = Arc::new(AppState::new(Arc::clone(&ingester)));
+        state.set_ready(true);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(serve(
+            listener,
+            state,
+            DEFAULT_MAX_CONCURRENT_STREAMS,
+            std::future::pending(),
+        ));
+        let client = connect_ingest_client(endpoint).await.unwrap();
+        (ingester, client, server, dir)
+    }
+
+    /// A `do_put` request whose frames the test sends one at a time.
+    fn manual(
+        tenant_id: Option<&str>,
+    ) -> (
+        tokio::sync::mpsc::Sender<FlightData>,
+        Request<impl Stream<Item = FlightData> + Send + 'static>,
+    ) {
+        let (send, receive) = tokio::sync::mpsc::channel::<FlightData>(2);
+        let sent = futures_util::stream::unfold(receive, |mut receive| async move {
+            receive.recv().await.map(|frame| (frame, receive))
+        });
+        let mut request = Request::new(sent);
+        if let Some(tenant_id) = tenant_id {
+            request
+                .metadata_mut()
+                .insert(prometheus_ingest::TENANT_HEADER, tenant_id.parse().unwrap());
+        }
+        (send, request)
+    }
+
+    /// Waits until the request memory reserved is `bytes`.
+    async fn reserved(ingester: &Ingester, bytes: usize) {
+        for _ in 0..500 {
+            if ingester.requests().reserved_bytes() == bytes {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "{} bytes of request memory are reserved, expected {bytes}",
+            ingester.requests().reserved_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn holds_memory_before_each_frame_and_until_the_batch_is_committed() {
+        let (ingester, mut client, server, dir) = start("holds", |config| {
+            config.max_concurrent_decodes = 1;
+            config.queue_timeout = Duration::from_secs(30);
+        })
+        .await;
+        // The only slot, so that the stream stops right before it commits.
+        let slot = ingester.requests().decode_slot().await.unwrap();
+        let mut frames = prometheus_ingest::encode_ingest_flight_data("team-a", &batch())
+            .unwrap()
+            .into_iter();
+        let (send, request) = manual(Some("team-a"));
+        send.send(frames.next().unwrap()).await.unwrap();
+        let mut acks = client.do_put(request).await.unwrap().into_inner();
+
+        // The largest frame, before the batch frame arrives. Reservations are whole KiB.
+        let max_frame =
+            (ingester.config().flight_batch_bytes() + FLIGHT_FRAME_OVERHEAD).div_ceil(1024) * 1024;
+        reserved(&ingester, max_frame).await;
+
+        // The frame itself, while its batch waits to be committed.
+        let frame = frames.next().unwrap();
+        let frame_bytes =
+            (frame.data_header.len() + frame.data_body.len() + frame.app_metadata.len())
+                .div_ceil(1024)
+                * 1024;
+        send.send(frame).await.unwrap();
+        reserved(&ingester, frame_bytes).await;
+
+        drop(slot);
+        let ack = acks.message().await.unwrap().expect("an acknowledgment");
+        assert_eq!(ack.app_metadata.as_ref(), 1u64.to_le_bytes().as_slice());
+        // The largest frame again, before the next frame.
+        reserved(&ingester, max_frame).await;
+        drop(send);
+        assert!(matches!(acks.message().await, Ok(None)));
+        reserved(&ingester, 0).await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ends_a_stream_whose_frame_does_not_arrive() {
+        let (ingester, mut client, server, dir) = start("slow", |config| {
+            config.body_timeout = Duration::from_millis(200);
+        })
+        .await;
+        let mut frames = prometheus_ingest::encode_ingest_flight_data("team-a", &batch())
+            .unwrap()
+            .into_iter();
+        // `send` stays open, so the stream does not end: its batch frame just never comes.
+        let (send, request) = manual(Some("team-a"));
+        send.send(frames.next().unwrap()).await.unwrap();
+        let mut acks = client.do_put(request).await.unwrap().into_inner();
+        let end = tokio::time::timeout(Duration::from_secs(10), acks.message())
+            .await
+            .expect("the stream ends");
+        let status = end.expect_err("a frame that does not arrive is an error");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+        reserved(&ingester, 0).await;
+        drop(send);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn writes_a_stream_without_a_tenant_to_the_default_tenant() {
+        let (ingester, mut client, server, dir) = start("default-tenant", |config| {
+            config.default_tenant_id = "team-a".to_owned();
+        })
+        .await;
+        // No tenant header, and no tenant in the descriptor either.
+        let mut frames = prometheus_ingest::encode_ingest_flight_data("unused", &batch()).unwrap();
+        frames[0]
+            .flight_descriptor
+            .as_mut()
+            .expect("the schema frame has a descriptor")
+            .path
+            .truncate(1);
+        let (send, request) = manual(None);
+        for frame in frames {
+            send.send(frame).await.unwrap();
+        }
+        drop(send);
+        let mut acks = client.do_put(request).await.unwrap().into_inner();
+        let ack = acks.message().await.unwrap().expect("an acknowledgment");
+        assert_eq!(ack.app_metadata.as_ref(), 1u64.to_le_bytes().as_slice());
+        assert!(matches!(acks.message().await, Ok(None)));
+
+        ingester.cut_parts().await.unwrap();
+        let tenants: Vec<String> = ingester
+            .list_parts()
+            .unwrap()
+            .into_iter()
+            .map(|part| part.tenant_id)
+            .collect();
+        assert_eq!(tenants, ["team-a"]);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_tenant_over_max_tenants_before_reading_a_frame() {
+        let (ingester, mut client, server, dir) = start("tenants", |config| {
+            config.limits.max_tenants = 1;
+        })
+        .await;
+        assert_eq!(
+            send_ingest_batch(&mut client, "team-a", &batch())
+                .await
+                .unwrap(),
+            1
+        );
+        let err = send_ingest_batch(&mut client, "team-b", &batch())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, prometheus_ingest::IngestError::RateLimited(_)),
+            "{err:?}"
+        );
+        // And before any of its frames is read: this stream sends none.
+        let (send, request) = manual(Some("team-b"));
+        let refused = tokio::time::timeout(Duration::from_secs(10), client.do_put(request))
+            .await
+            .expect("refused without waiting for a frame");
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::ResourceExhausted);
+        drop(send);
+        ingester.cut_parts().await.unwrap();
+        let tenants: Vec<String> = ingester
+            .list_parts()
+            .unwrap()
+            .into_iter()
+            .map(|part| part.tenant_id)
+            .collect();
+        assert_eq!(tenants, ["team-a"]);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -385,6 +385,8 @@ pub struct IngestStreamDecoder {
     max_batch_bytes: usize,
     expected_schema: Option<SchemaRef>,
     header_tenant: Option<String>,
+    /// Tenant of a stream that names none, [`DEFAULT_TENANT_ID`] if `None`.
+    default_tenant: Option<String>,
     active_tenant: Option<String>,
     active_schema: Option<SchemaRef>,
     buffered_bytes: usize,
@@ -398,7 +400,8 @@ impl IngestStreamDecoder {
     /// without it, any canonical `chunk_hot_variant_v1` schema is accepted. `header_tenant` is the
     /// stream's validated [`TENANT_HEADER`], see [`parse_tenant_header`]. A tenant in the
     /// `FlightDescriptor` path must match it, and without either the tenant is
-    /// [`DEFAULT_TENANT_ID`].
+    /// [`DEFAULT_TENANT_ID`], or the one set with
+    /// [`with_default_tenant`](Self::with_default_tenant).
     pub fn new(
         max_batch_bytes: usize,
         expected: Option<&SchemaConfig>,
@@ -416,6 +419,14 @@ impl IngestStreamDecoder {
         ))
     }
 
+    /// Sets the tenant of a stream that names none, in its [`TENANT_HEADER`] or its
+    /// `FlightDescriptor` path, instead of [`DEFAULT_TENANT_ID`].
+    #[must_use]
+    pub fn with_default_tenant(mut self, tenant_id: impl Into<String>) -> Self {
+        self.default_tenant = Some(tenant_id.into());
+        self
+    }
+
     /// Returns the most IPC payload bytes accepted per batch.
     #[must_use]
     pub const fn max_batch_bytes(&self) -> usize {
@@ -431,6 +442,7 @@ impl IngestStreamDecoder {
             max_batch_bytes,
             expected_schema,
             header_tenant,
+            default_tenant: None,
             active_tenant: None,
             active_schema: None,
             buffered_bytes: 0,
@@ -495,6 +507,7 @@ impl IngestStreamDecoder {
                 let tenant = resolve_tenant(
                     msg.flight_descriptor.as_ref(),
                     self.header_tenant.as_deref(),
+                    self.default_tenant.as_deref().unwrap_or(DEFAULT_TENANT_ID),
                 )?;
                 // Lock the stream's tenant on the first Schema frame so a later Schema frame cannot
                 // silently switch tenants or fall back to `anonymous` mid-stream.
@@ -544,6 +557,7 @@ impl IngestStreamDecoder {
                     .active_tenant
                     .clone()
                     .or_else(|| self.header_tenant.clone())
+                    .or_else(|| self.default_tenant.clone())
                     .unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
                 // Reset per-batch byte accounting once the batch is materialized and handed off.
                 self.buffered_bytes = 0;
@@ -621,6 +635,7 @@ fn validate_tenant_id(tenant_id: &str, source: &str) -> Result<(), IngestError> 
 fn resolve_tenant(
     descriptor: Option<&FlightDescriptor>,
     header_tenant: Option<&str>,
+    default_tenant: &str,
 ) -> Result<String, IngestError> {
     let desc = descriptor.ok_or_else(|| {
         IngestError::InvalidRequest(format!(
@@ -657,7 +672,7 @@ fn resolve_tenant(
         }
         return Ok(tenant.clone());
     }
-    Ok(header_tenant.unwrap_or(DEFAULT_TENANT_ID).to_owned())
+    Ok(header_tenant.unwrap_or(default_tenant).to_owned())
 }
 
 /// Tonic [`FlightService`] implementation of Prometheus `IngestAPI`, accepting
@@ -1292,27 +1307,40 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_tenant(Some(&path_only), None).unwrap(),
+            resolve_tenant(Some(&path_only), None, DEFAULT_TENANT_ID).unwrap(),
             DEFAULT_TENANT_ID
         );
+        // A stream that names no tenant gets the default the receiver set, and only it.
         assert_eq!(
-            resolve_tenant(Some(&path_only), Some("tenant-a")).unwrap(),
-            "tenant-a"
+            resolve_tenant(Some(&path_only), None, "team-z").unwrap(),
+            "team-z"
         );
         assert_eq!(
-            resolve_tenant(Some(&desc("tenant-b")), None).unwrap(),
+            resolve_tenant(Some(&desc("tenant-b")), None, "team-z").unwrap(),
             "tenant-b"
         );
         assert_eq!(
-            resolve_tenant(Some(&desc("tenant-a")), Some("tenant-a")).unwrap(),
+            resolve_tenant(Some(&path_only), Some("tenant-a"), "team-z").unwrap(),
+            "tenant-a"
+        );
+        assert_eq!(
+            resolve_tenant(Some(&path_only), Some("tenant-a"), DEFAULT_TENANT_ID).unwrap(),
+            "tenant-a"
+        );
+        assert_eq!(
+            resolve_tenant(Some(&desc("tenant-b")), None, DEFAULT_TENANT_ID).unwrap(),
+            "tenant-b"
+        );
+        assert_eq!(
+            resolve_tenant(Some(&desc("tenant-a")), Some("tenant-a"), DEFAULT_TENANT_ID).unwrap(),
             "tenant-a"
         );
         assert!(matches!(
-            resolve_tenant(None, None),
+            resolve_tenant(None, None, DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         assert!(matches!(
-            resolve_tenant(None, Some("tenant-a")),
+            resolve_tenant(None, Some("tenant-a"), DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         let cmd_desc = FlightDescriptor {
@@ -1321,7 +1349,7 @@ mod tests {
             path: Vec::new(),
         };
         assert!(matches!(
-            resolve_tenant(Some(&cmd_desc), None),
+            resolve_tenant(Some(&cmd_desc), None, DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         let empty_path = FlightDescriptor {
@@ -1330,7 +1358,7 @@ mod tests {
             path: Vec::new(),
         };
         assert!(matches!(
-            resolve_tenant(Some(&empty_path), None),
+            resolve_tenant(Some(&empty_path), None, DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         let extra_segments = FlightDescriptor {
@@ -1343,15 +1371,19 @@ mod tests {
             ],
         };
         assert!(matches!(
-            resolve_tenant(Some(&extra_segments), None),
+            resolve_tenant(Some(&extra_segments), None, DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         assert!(matches!(
-            resolve_tenant(Some(&desc("tenant-b")), Some("tenant-a")),
+            resolve_tenant(Some(&desc("tenant-b")), Some("tenant-a"), DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         assert!(matches!(
-            resolve_tenant(Some(&desc("tenant-b")), Some(DEFAULT_TENANT_ID)),
+            resolve_tenant(
+                Some(&desc("tenant-b")),
+                Some(DEFAULT_TENANT_ID),
+                DEFAULT_TENANT_ID
+            ),
             Err(IngestError::InvalidRequest(_))
         ));
         for bad in [
@@ -1359,14 +1391,14 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    resolve_tenant(Some(&desc(bad)), None),
+                    resolve_tenant(Some(&desc(bad)), None, DEFAULT_TENANT_ID),
                     Err(IngestError::InvalidRequest(_))
                 ),
                 "expected InvalidRequest for descriptor tenant {bad:?}"
             );
         }
         assert_eq!(
-            resolve_tenant(Some(&desc("team.prod_1:a")), None).unwrap(),
+            resolve_tenant(Some(&desc("team.prod_1:a")), None, DEFAULT_TENANT_ID).unwrap(),
             "team.prod_1:a"
         );
     }

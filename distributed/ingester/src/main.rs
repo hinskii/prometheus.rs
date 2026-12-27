@@ -243,7 +243,8 @@ struct Flags {
     )]
     flight_max_batch_bytes: usize,
     /// Most Arrow Flight streams open at once on one connection. Streams beyond what request
-    /// memory admits wait for it and fail with RESOURCE_EXHAUSTED after a second.
+    /// memory, or their tenant's share of it, admits wait for it and fail with
+    /// RESOURCE_EXHAUSTED after a second.
     #[arg(
         long = "flight.max-concurrent-streams",
         value_name = "n",
@@ -338,7 +339,7 @@ struct Flags {
         default_value = "1000"
     )]
     max_tenants: usize,
-    /// Tenant of writes without X-Prom-Tenant.
+    /// Tenant of writes without X-Prom-Tenant, and of Arrow Flight streams that name no tenant.
     #[arg(
         long = "ingester.default-tenant",
         value_name = "id",

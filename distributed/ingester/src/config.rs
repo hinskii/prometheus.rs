@@ -53,7 +53,8 @@ pub struct IngesterConfig {
     pub max_unflushed_age: Option<Duration>,
     /// Writes are rejected with HTTP 429 once local parts take up this many bytes.
     pub max_local_bytes: u64,
-    /// Tenant of requests without a tenant header.
+    /// Tenant of requests without a tenant header, and of Arrow Flight streams that name no tenant
+    /// in their header or descriptor either.
     pub default_tenant_id: String,
     /// Compression of local parts.
     pub preset: CompressionPreset,
@@ -464,6 +465,29 @@ mod tests {
             MAX_TENANT_SERIES_BYTES
         );
         large.validate().unwrap();
+    }
+
+    #[test]
+    fn caps_flight_batches_by_a_tenants_request_memory() {
+        let mut config = IngesterConfig::new("data");
+        config.max_tenant_request_bytes = 1 << 20;
+        // Twice the largest frame is reserved while it is decoded, and must fit.
+        assert_eq!(
+            config.flight_batch_bytes(),
+            (1 << 19) - FLIGHT_FRAME_OVERHEAD
+        );
+        config.validate().unwrap();
+
+        // No room for a batch at all.
+        config.max_tenant_request_bytes = 2 * FLIGHT_FRAME_OVERHEAD;
+        assert_eq!(config.flight_batch_bytes(), 0);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("flight_max_batch_bytes"), "{err}");
+
+        let mut zero = IngesterConfig::new("data");
+        zero.flight_max_batch_bytes = 0;
+        let err = zero.validate().unwrap_err().to_string();
+        assert!(err.contains("flight_max_batch_bytes"), "{err}");
     }
 
     #[test]

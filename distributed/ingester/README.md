@@ -39,8 +39,8 @@ prom-router ─▶ Arrow Flight do_put (IngestAPI) ─▶ IPC batch ─▶ Tenan
     its batches without failing the write.
   - Batches are committed on blocking threads holding the same decode slots as HTTP writes, so
     committing never occupies the threads that serve connections.
-  - Waiting for memory or a slot ends after 1s with `RESOURCE_EXHAUSTED`, which `prom-router`
-    answers with 429.
+  - Waiting for memory, also for the tenant's half of it, or for a slot ends after 1s with
+    `RESOURCE_EXHAUSTED`, which `prom-router` answers with 429.
   - A connection may have `--flight.max-concurrent-streams` (default 64) streams open, and HTTP/2
     flow control lets a peer send at most 1MiB per stream and 8MiB per connection ahead of what
     streams read, which is the only memory a connection holds outside of the request memory.
@@ -99,7 +99,8 @@ prom-router ─▶ Arrow Flight do_put (IngestAPI) ─▶ IPC batch ─▶ Tenan
      or, without one, reserves each frame as it arrives, up to the 32MiB body limit. A body of
      several frames is then copied into one buffer, which needs twice its size for a moment. One
      tenant may hold half of the request memory, so a few slow or large requests of one tenant
-     cannot block the others.
+     cannot block the others. Requests of a tenant that holds its half wait for its other
+     requests to return memory, like requests wait for the request memory.
   3. The body must arrive within 30s, or the request returns 503 and frees its memory.
   4. The request reserves what decoding is expected to use, estimated from the decompressed size
      its Snappy header declares, or for zstd from its size, and cut down to what its tenant has
@@ -110,8 +111,8 @@ prom-router ─▶ Arrow Flight do_put (IngestAPI) ─▶ IPC batch ─▶ Tenan
      The decoder rejects requests whose decompressed bytes or expanded labels outgrow what was
      reserved, and they are decoded again with four times as much reserved.
 
-  Waiting for memory or a decode slot ends after 1s with 429. A request that needs more memory
-  than one tenant may hold returns 413.
+  Waiting for memory, also for the tenant's half of it, or for a decode slot ends after 1s with
+  429. A request that needs more memory than one tenant may hold returns 413.
 - Parts are compressed and written on a runtime of their own (`--ingester.cut-threads`, default a
   quarter of the cores), so that a cut never occupies the threads that accept connections, read
   request bodies, and answer `/-/ready`.
