@@ -16,7 +16,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::mem;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -410,11 +409,15 @@ impl SeriesRegistry {
         end.max(start)
     }
 
-    /// Frees all retired slots that have not been revived, and shrinks the registry if few are left.
+    /// Frees up to `max` retired slots that have not been revived. Once none are left, shrinks the
+    /// registry if few slots are used, and returns true.
     ///
-    /// Nothing may hold samples from before the slots were retired.
-    pub(crate) fn free_retired(&mut self) {
-        for index in mem::take(&mut self.retired) {
+    /// Freeing in parts lets the caller release the lock in between, like
+    /// [`retire_idle`](Self::retire_idle). Nothing may hold samples from before the slots were
+    /// retired.
+    pub(crate) fn free_retired(&mut self, max: usize) -> bool {
+        let start = self.retired.len().saturating_sub(max);
+        for index in self.retired.drain(start..) {
             let state = self.states.get(index);
             if state & RETIRED == 0 {
                 continue;
@@ -430,7 +433,11 @@ impl SeriesRegistry {
                 self.free.push(Reverse(index));
             }
         }
+        if !self.retired.is_empty() {
+            return false;
+        }
         self.shrink();
+        true
     }
 
     /// Removes the free slots at the end if they are at least half of all slots.
@@ -567,7 +574,7 @@ mod tests {
         // The state of a removed slot stays charged, and only a label set that fits can add it again.
         registry.touch([0].into_iter(), 1_000);
         retire_all(&mut registry, 1_000, Duration::from_secs(1));
-        registry.free_retired();
+        assert!(registry.free_retired(usize::MAX));
         assert_eq!(registry.num_slots(), 1);
         assert_eq!(
             registry.bytes(),
@@ -585,7 +592,7 @@ mod tests {
     fn evict_except(registry: &mut SeriesRegistry, used: &[u32], now_ms: u64) {
         registry.touch(used.iter().copied(), now_ms);
         retire_all(registry, now_ms, Duration::from_millis(1));
-        registry.free_retired();
+        assert!(registry.free_retired(usize::MAX));
     }
 
     #[test]
@@ -647,12 +654,12 @@ mod tests {
         // Registering a retired series makes old references work again.
         let revived = registry.get_or_insert(&labels("idle"), 160).unwrap();
         assert_eq!(revived, (0, 0));
-        registry.free_retired();
+        assert!(registry.free_retired(usize::MAX));
         assert_eq!(registry.get(&labels("idle"), 160).unwrap(), Some((0, 0)));
 
         registry.touch([1].into_iter(), 200);
         assert!(retire_all(&mut registry, 220, timeout));
-        registry.free_retired();
+        assert!(registry.free_retired(usize::MAX));
         assert_eq!(registry.get(&labels("idle"), 220).unwrap(), None);
         let reused = registry.get_or_insert(&labels("new"), 220).unwrap();
         assert_eq!(reused, (0, 2));

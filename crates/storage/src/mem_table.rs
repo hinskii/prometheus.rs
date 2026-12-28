@@ -243,6 +243,43 @@ pub(crate) struct Inner {
     /// Runs while an eviction scan has released the registry between two parts.
     #[cfg(test)]
     between_scan_parts: EvictHook,
+    /// Runs while an eviction has released the registry between two parts of freeing retired
+    /// series.
+    #[cfg(test)]
+    between_free_parts: EvictHook,
+    /// Runs once in a call to `evict_idle`, after it recorded its request and before it tries the
+    /// lock.
+    #[cfg(test)]
+    before_evict_lock: OnceHook,
+    /// Runs once in a call that took the lock and found its request served, before it unlocks.
+    #[cfg(test)]
+    before_evict_skip: OnceHook,
+}
+
+/// A test hook that runs once and may call back into the table.
+#[cfg(test)]
+#[derive(Default)]
+struct OnceHook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl OnceHook {
+    fn set(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn run(&self) {
+        let hook = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for OnceHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnceHook")
+    }
 }
 
 /// Lets tests change a table while an eviction runs.
@@ -311,6 +348,12 @@ impl MemTable {
             after_evict_pass: EvictHook::default(),
             #[cfg(test)]
             between_scan_parts: EvictHook::default(),
+            #[cfg(test)]
+            between_free_parts: EvictHook::default(),
+            #[cfg(test)]
+            before_evict_lock: OnceHook::default(),
+            #[cfg(test)]
+            before_evict_skip: OnceHook::default(),
         };
         Self {
             inner: Arc::new(inner),
@@ -500,8 +543,9 @@ impl Inner {
     /// The log lock orders this with appenders. Those that start after the new epoch see that a series
     /// is retired and reject its references. Nothing is freed until the samples of all others are gone.
     ///
-    /// Slots are scanned [`EVICT_SCAN_SLOTS`] at a time, releasing the registry lock in between, so
-    /// that a table with millions of series does not block its writers for the whole scan. Appenders
+    /// Slots are scanned, and retired series freed, [`EVICT_SCAN_SLOTS`] at a time, releasing the
+    /// registry lock in between, so that a table with millions of series does not block its writers
+    /// for the whole scan or the whole free. Appenders
     /// may already stage samples between retiring and the new epoch, so the epoch protocol does not
     /// depend on holding the lock throughout.
     ///
@@ -509,6 +553,8 @@ impl Inner {
     /// because a flush that just finished may be what lets it free the retired series.
     fn evict_idle(&self) {
         self.evict_requested.store(true, Ordering::Relaxed);
+        #[cfg(test)]
+        self.before_evict_lock.run();
         loop {
             // With the fence after the unlock below, either this call takes the lock, or the holder
             // sees the request after it unlocks.
@@ -520,13 +566,16 @@ impl Inner {
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                 Err(TryLockError::WouldBlock) => return,
             };
-            // Another call may have served this request already.
-            if !self.evict_requested.swap(false, Ordering::Relaxed) {
-                return;
+            // Another call may have served this request already. Check again after the unlock even
+            // then: a call that found the lock taken meanwhile counts on it.
+            if self.evict_requested.swap(false, Ordering::Relaxed) {
+                self.evict_idle_once();
+                #[cfg(test)]
+                self.after_evict_pass.run();
+            } else {
+                #[cfg(test)]
+                self.before_evict_skip.run();
             }
-            self.evict_idle_once();
-            #[cfg(test)]
-            self.after_evict_pass.run();
             drop(evicting);
             fence(Ordering::SeqCst);
             if !self.evict_requested.load(Ordering::Relaxed) {
@@ -547,7 +596,7 @@ impl Inner {
                 if !old_samples_gone {
                     return;
                 }
-                registry.free_retired();
+                registry = self.free_retired(registry);
             }
             (flushed_until_ms, registry.num_slots())
         };
@@ -579,11 +628,31 @@ impl Inner {
                 };
                 // Without anything from before the epoch, there is no need to wait for the next call.
                 if old_samples_gone {
-                    registry.free_retired();
+                    drop(self.free_retired(registry));
                 }
             }
             return;
         }
+    }
+
+    /// Frees the retired series [`EVICT_SCAN_SLOTS`] at a time, and releases the registry lock in
+    /// between like the scan does. Returns the lock again once all are freed.
+    ///
+    /// Releasing it is safe because only the lock holder revives a series, and freeing skips revived
+    /// ones. Appenders reject references to retired series without the lock.
+    fn free_retired<'a>(
+        &'a self,
+        mut registry: RwLockWriteGuard<'a, SeriesRegistry>,
+    ) -> RwLockWriteGuard<'a, SeriesRegistry> {
+        while !registry.free_retired(EVICT_SCAN_SLOTS) {
+            drop(registry);
+            #[cfg(test)]
+            self.between_free_parts.run();
+            // Let writers that wait for the lock take it before the next part.
+            std::thread::yield_now();
+            registry = self.registry_mut();
+        }
+        registry
     }
 
     pub(crate) fn build(&self, table: &Table) -> Result<PromBatch> {
@@ -1555,6 +1624,66 @@ mod tests {
         table.inner.after_evict_pass.set(finish);
         table.evict_idle();
         assert!(table.is_unused(), "retired series were not freed");
+    }
+
+    /// A call whose request another eviction served takes the lock and leaves without a pass. A
+    /// flush that finishes while it holds the lock finds the lock taken, so that call has to run
+    /// for the flush.
+    #[test]
+    fn eviction_runs_for_a_flush_that_found_a_served_call_holding_the_lock() {
+        let mut table = table(EVICT_AT_ONCE);
+        let up = table.register("up", []).unwrap();
+        commit(&table, &[(up, 1, 1.0)]);
+        assert!(table.seal());
+        let sealed = table.next_flush().unwrap();
+        // Between the request of the call below and its try for the lock, a whole other eviction
+        // runs. It serves the request: it retires `up`, but cannot free it while `sealed` holds its
+        // sample.
+        let inner = Arc::downgrade(&table.inner);
+        table
+            .inner
+            .before_evict_lock
+            .set(move || inner.upgrade().unwrap().evict_idle());
+        // The call then takes the lock and finds nothing to do. Before it unlocks, the flush
+        // finishes and asks for an eviction, which finds the lock taken.
+        table.inner.before_evict_skip.set(move || sealed.finish());
+        table.evict_idle();
+        assert!(table.is_unused(), "retired series were not freed");
+    }
+
+    /// A writer revives a retired series while the eviction that frees them has released the
+    /// registry between two parts. The revived series and its references survive, the others are
+    /// freed.
+    #[test]
+    fn freeing_in_parts_keeps_series_revived_in_between() {
+        let table = table(EVICT_AT_ONCE);
+        let ids: Vec<String> = (0..3 * EVICT_SCAN_SLOTS + 1)
+            .map(|i| i.to_string())
+            .collect();
+        let refs: Vec<_> = ids
+            .iter()
+            .map(|id| table.register("up", [("id", id.as_str())]).unwrap())
+            .collect();
+        let inner = Arc::downgrade(&table.inner);
+        let parts = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&parts);
+        let first = refs[0];
+        table.inner.between_free_parts.set(move || {
+            // The last slots are freed first, so the first series is still retired here.
+            if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+                let revived = inner.upgrade().unwrap().register("up", [("id", "0")]);
+                assert_eq!(revived.unwrap(), first);
+            }
+        });
+        table.evict_idle();
+        assert_eq!(parts.load(Ordering::Relaxed), 3, "did not free in parts");
+        let mut appender = table.appender();
+        appender.append(refs[0], Sample::new(1, 1.0)).unwrap();
+        assert!(matches!(
+            appender.append(refs[1], Sample::new(1, 1.0)),
+            Err(Error::UnknownSeries)
+        ));
+        assert_eq!(table.inner.registry().num_slots(), 1, "did not shrink");
     }
 
     /// Writers add more slots between two parts of a scan than one part covers. The scan still ends,
