@@ -33,7 +33,10 @@ pub struct IngesterConfig {
     /// Directory for local `.vortex` parts. Created if missing.
     pub data_dir: PathBuf,
     /// Remote Write 2.0 decoding limits and the schema of all batches. Its
-    /// [`SchemaConfig`](prometheus_schema::SchemaConfig) also configures the in-memory tables.
+    /// [`SchemaConfig`](prometheus_schema::SchemaConfig) also configures the in-memory tables,
+    /// and must not set
+    /// [`max_samples_per_chunk`](prometheus_schema::SchemaConfig::max_samples_per_chunk), see
+    /// [`validate`](Self::validate).
     pub rw2: Rw2Config,
     /// Memory limits of the in-memory tables, per tenant and for all tenants together.
     ///
@@ -55,7 +58,7 @@ pub struct IngesterConfig {
     /// behind, before its writes are rejected with 503 and `/-/ready` fails. This bounds what a
     /// crash loses. `None` means three [`part_interval`](Self::part_interval)s.
     pub max_unflushed_age: Option<Duration>,
-    /// Writes are rejected with HTTP 429 once local parts take up this many bytes.
+    /// Writes are rejected with HTTP 503 once local parts take up this many bytes.
     pub max_local_bytes: u64,
     /// Tenant of requests without a tenant header.
     pub default_tenant_id: String,
@@ -71,15 +74,26 @@ pub struct IngesterConfig {
     /// up to [`Rw2Config::max_decoded_bytes`], [`Rw2Config::max_expanded_label_bytes`], and
     /// [`max_tenant_request_bytes`](Self::max_tenant_request_bytes).
     ///
+    /// Enforced by the server that reads request bodies, not by
+    /// [`Ingester::push_rw2`](crate::Ingester::push_rw2): callers of the library must bound the
+    /// memory of their requests themselves.
+    ///
     /// [`max_concurrent_decodes`]: Self::max_concurrent_decodes
     pub max_request_bytes: usize,
     /// Part of [`max_request_bytes`](Self::max_request_bytes) that the requests of one tenant may
     /// hold together, so that a few slow or large requests of one tenant cannot block all others.
     /// A request that needs more than this on its own returns 413.
+    ///
+    /// Enforced by the server that reads request bodies, not by
+    /// [`Ingester::push_rw2`](crate::Ingester::push_rw2).
     pub max_tenant_request_bytes: usize,
     /// Most requests that are decoded and committed at the same time. Decoding is CPU-bound, so
     /// more requests than cores do not add throughput. Requests take a slot only after their body
     /// is read.
+    ///
+    /// The server that reads request bodies enforces this.
+    /// [`Ingester::push_rw2`](crate::Ingester::push_rw2) only keeps this many decoders between
+    /// requests, and decodes any number of requests at a time.
     pub max_concurrent_decodes: usize,
     /// Worker threads of the runtime that builds, compresses, and writes parts.
     ///
@@ -114,6 +128,8 @@ pub const DEFAULT_MAX_CONCURRENT_CUTS: usize = 2;
 pub const DEFAULT_MAX_TENANTS: usize = 1_000;
 /// Default [`Limits::max_table_samples`].
 const DEFAULT_TABLE_SAMPLES: usize = 4 << 20;
+/// Fewest samples per table: smaller [`Limits::max_table_samples`] are raised to this.
+const MIN_TABLE_SAMPLES: usize = 1024;
 /// Memory one pooled decoder keeps between requests, which
 /// [`IngesterConfig::max_request_bytes`] includes. Decoders trim their scratch buffers after each
 /// request to about 1 MiB of decompressed bytes, a zstd window of at most 1 MiB, and a few hundred
@@ -197,14 +213,15 @@ impl IngesterConfig {
     }
 
     /// Memory building one part is expected to use: [`BUILD_BYTES_PER_SAMPLE`] for each of the
-    /// [`Limits::max_table_samples`] of a table. [`validate`](Self::validate) rejects
-    /// [`tenant_limits`](Self::tenant_limits) with larger tables than
-    /// [`per_tenant`](TenantLimits::per_tenant), so this covers every tenant.
+    /// [`Limits::max_table_samples`] of a table, at least 1024 as for the tables themselves.
+    /// [`validate`](Self::validate) rejects [`tenant_limits`](Self::tenant_limits) with larger
+    /// tables than [`per_tenant`](TenantLimits::per_tenant), so this covers every tenant.
     #[must_use]
     pub fn build_bytes(&self) -> usize {
         self.limits
             .per_tenant
             .max_table_samples
+            .max(MIN_TABLE_SAMPLES)
             .saturating_mul(BUILD_BYTES_PER_SAMPLE)
     }
 
@@ -248,10 +265,22 @@ impl IngesterConfig {
     }
 
     /// Checks the configuration for values the ingester cannot run with.
+    ///
+    /// Rejects [`max_samples_per_chunk`](prometheus_schema::SchemaConfig::max_samples_per_chunk):
+    /// a table is then cut into one row per chunk, each with its own copy of the series' labels,
+    /// so the labels of a table could exceed what one part holds even within
+    /// [`MAX_TENANT_SERIES_BYTES`], and its acknowledged samples would be dropped.
     pub fn validate(&self) -> Result<()> {
         if self.data_dir.as_os_str().is_empty() {
             return Err(Error::InvalidConfig(
                 "data_dir must not be empty".to_owned(),
+            ));
+        }
+        if self.rw2.ingest().schema().max_samples_per_chunk().is_some() {
+            return Err(Error::InvalidConfig(
+                "max_samples_per_chunk is not supported, because it copies the labels of a \
+                 series into every chunk of a part"
+                    .to_owned(),
             ));
         }
         if self.part_interval.is_zero() {
@@ -309,7 +338,7 @@ impl IngesterConfig {
                 "max_local_bytes must be greater than zero".to_owned(),
             ));
         }
-        // Each would reject every write with 429 while `/-/ready` reports success.
+        // Each would reject every write while `/-/ready` reports success.
         if self.limits.max_tenants == 0 {
             return Err(Error::InvalidConfig(
                 "max_tenants must be greater than zero".to_owned(),
@@ -327,6 +356,12 @@ impl IngesterConfig {
             if limits.max_sample_bytes == 0 || limits.max_series_bytes == 0 {
                 return Err(Error::InvalidConfig(format!(
                     "the samples and series of {} must each be allowed more than zero bytes",
+                    tenant()
+                )));
+            }
+            if limits.max_table_samples == 0 {
+                return Err(Error::InvalidConfig(format!(
+                    "the tables of {} must hold more than zero samples",
                     tenant()
                 )));
             }
@@ -412,6 +447,10 @@ mod tests {
         small.set_memory_bytes(256 << 20);
         small.validate().unwrap();
         assert_eq!(small.memory_bytes(), 256 << 20);
+
+        // Tables hold at least 1024 samples, so building one needs memory for that many.
+        small.limits.per_tenant.max_table_samples = 1;
+        assert_eq!(small.build_bytes(), 1024 * BUILD_BYTES_PER_SAMPLE);
     }
 
     #[test]
@@ -483,6 +522,21 @@ mod tests {
         let mut too_many_series = IngesterConfig::new("data");
         too_many_series.limits.max_total_bytes = 4 << 30;
         too_many_series.limits.per_tenant.max_series_bytes = MAX_TENANT_SERIES_BYTES + 1;
+        let mut zero_table = IngesterConfig::new("data");
+        zero_table.limits.per_tenant.max_table_samples = 0;
+        let mut zero_table_override = IngesterConfig::new("data");
+        zero_table_override
+            .tenant_limits
+            .insert("small".to_owned(), Limits::new(1 << 20, 0, 1 << 20));
+        let mut chunked = IngesterConfig::new("data");
+        let schema = prometheus_schema::SchemaConfig::default()
+            .with_max_samples_per_chunk(Some(120))
+            .unwrap();
+        chunked.rw2 = Rw2Config::default().with_ingest(
+            prometheus_ingest::IngestConfig::default()
+                .with_schema(schema)
+                .unwrap(),
+        );
         for (config, want) in [
             (empty_dir, "data_dir must not be empty"),
             (zero_interval, "part_interval must be greater than zero"),
@@ -509,6 +563,15 @@ mod tests {
             (zero_override, "of \"small\" must each be allowed"),
             (override_over_tables, "the tables of \"big\" may hold"),
             (too_many_series, "whose labels fit in one part"),
+            (
+                zero_table,
+                "the tables of one tenant must hold more than zero",
+            ),
+            (
+                zero_table_override,
+                "the tables of \"small\" must hold more than zero",
+            ),
+            (chunked, "max_samples_per_chunk is not supported"),
         ] {
             match config.validate() {
                 Err(Error::InvalidConfig(message)) => {

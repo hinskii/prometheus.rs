@@ -92,15 +92,17 @@ pub(crate) struct LocalParts {
 
 /// A part that is being written, from [`LocalParts::next`].
 ///
-/// [`LocalParts::list`] does not return it until [`added`](Self::added) counts its bytes. Dropping
-/// it without that leaves the file uncounted, so [`discard`](Self::discard) a part whose write
-/// failed instead.
+/// [`LocalParts::list`] does not return it until [`added`](Self::added) counts its bytes.
+/// Dropping it without that or [`discard`](Self::discard), for example on a panic between the
+/// rename and the count, keeps it hidden until the ingester restarts, because its file may not be
+/// durable.
 #[derive(Debug)]
 pub(crate) struct NewPart {
     parts: Arc<LocalParts>,
     seq: u64,
     path: PathBuf,
-    /// Keeps the part from being listed after it is dropped.
+    /// Keeps the part from being listed after it is dropped. Cleared only once the part is counted
+    /// or its file is gone.
     hidden: bool,
 }
 
@@ -111,10 +113,11 @@ impl NewPart {
     }
 
     /// Records that the part was written durably with `size_bytes`, and lists it.
-    pub(crate) fn added(self, size_bytes: u64) {
+    pub(crate) fn added(mut self, size_bytes: u64) {
         // Counted before it is listed, so that a concurrent `remove` subtracts what was added.
         self.parts
             .change_bytes(|bytes| bytes.saturating_add(size_bytes));
+        self.hidden = false;
     }
 
     /// Removes the file of a part whose write failed, so that its table is written into a new part
@@ -129,13 +132,13 @@ impl NewPart {
 
     /// Like [`discard`](Self::discard), removing the file with `remove`, which tests make fail.
     fn discard_with(mut self, remove: impl FnOnce(&Path) -> io::Result<()>) {
-        if let Err(e) = skip_not_found(remove(&self.path)) {
-            eprintln!(
+        match skip_not_found(remove(&self.path)) {
+            Ok(_) => self.hidden = false,
+            Err(e) => eprintln!(
                 "warning: could not remove {} after writing it failed, so it is not listed until \
                  restart: {e}",
                 self.path.display()
-            );
-            self.hidden = true;
+            ),
         }
     }
 }
@@ -269,22 +272,35 @@ impl LocalParts {
 
     /// Returns the next part of `tenant_id`, creating its directory if missing. This does blocking
     /// file I/O.
+    ///
+    /// Fails with [`Error::UnexpectedFile`] if the tenant's entry is not a directory, such as a
+    /// symlink, which [`list`](Self::list) would skip, or a file.
     pub(crate) fn next(self: &Arc<Self>, tenant_id: &str) -> Result<NewPart> {
         validate_tenant_id(tenant_id)?;
         let dir = self.dir.join(tenant_id);
-        if !dir.is_dir() {
-            fs::create_dir(&dir).or_else(|e| match e.kind() {
-                io::ErrorKind::AlreadyExists => Ok(()),
-                _ => Err(e),
-            })?;
-            sync_dir(&self.dir)?;
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(Error::UnexpectedFile(dir)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        if !fs::symlink_metadata(&dir)?.is_dir() {
+                            return Err(Error::UnexpectedFile(dir));
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                sync_dir(&self.dir)?;
+            }
+            Err(e) => return Err(e.into()),
         }
         let seq = self.next_seq()?;
         Ok(NewPart {
             parts: Arc::clone(self),
             seq,
             path: dir.join(part_file_name(seq)),
-            hidden: false,
+            hidden: true,
         })
     }
 
@@ -307,6 +323,10 @@ impl LocalParts {
     }
 
     /// Deletes a part. Deleting a part that is already gone succeeds.
+    ///
+    /// Fails with [`Error::UnknownPart`] unless `part` is one that [`list`](Self::list) can return:
+    /// its path must be where its tenant and sequence number put it, and it must not be being
+    /// written. The bytes it frees are taken from the file, not from `part`.
     pub(crate) fn remove(&self, part: &Part) -> Result<()> {
         self.remove_with(part, || {})
     }
@@ -314,6 +334,21 @@ impl LocalParts {
     /// Like [`remove`](Self::remove), calling `after_unlink` between deleting the file and
     /// counting it, where tests recount.
     fn remove_with(&self, part: &Part, after_unlink: impl FnOnce()) -> Result<()> {
+        validate_tenant_id(&part.tenant_id)?;
+        let unknown = || Error::UnknownPart(part.path.clone());
+        let path = self
+            .dir
+            .join(&part.tenant_id)
+            .join(part_file_name(part.seq));
+        if part.path != path {
+            return Err(unknown());
+        }
+        {
+            let range = self.lock_seq();
+            if part.seq >= range.next || range.pending.contains(&part.seq) {
+                return Err(unknown());
+            }
+        }
         /// Ends the removal once `bytes` reflects it, or the file was not deleted.
         struct Removing<'a>(&'a AtomicUsize);
         impl Drop for Removing<'_> {
@@ -323,18 +358,23 @@ impl LocalParts {
         }
         self.removing.fetch_add(1, Ordering::SeqCst);
         let removing = Removing(&self.removing);
-        let removed = fs::remove_file(&part.path);
+        let size_bytes = match skip_not_found(fs::symlink_metadata(&path))? {
+            None => return Ok(()),
+            Some(metadata) if metadata.is_file() => metadata.len(),
+            Some(_) => return Err(unknown()),
+        };
+        let removed = fs::remove_file(&path);
         after_unlink();
         match removed {
             Ok(()) => {
-                // Saturate, so that the count cannot wrap if the file changed size behind our back.
-                self.change_bytes(|bytes| bytes.saturating_sub(part.size_bytes));
+                // Saturate, so that the count cannot wrap if parts were deleted behind our back.
+                self.change_bytes(|bytes| bytes.saturating_sub(size_bytes));
                 drop(removing);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         }
-        if let Some(dir) = part.path.parent() {
+        if let Some(dir) = path.parent() {
             sync_dir(dir)?;
         }
         Ok(())
@@ -346,7 +386,8 @@ impl LocalParts {
     /// Must not run while a part is being written, which [`NewPart::added`] could otherwise count
     /// twice or not at all. Keeps the old count if the directory cannot be read, or if a part was
     /// added or removed during the scan, or is being removed, which the scan may then have seen
-    /// or not.
+    /// or not. Counts only listed parts: a part whose failed write could not be removed was never
+    /// added, so it is never subtracted either.
     pub(crate) fn recount(&self) -> u64 {
         self.recount_with(|| {})
     }
@@ -355,7 +396,7 @@ impl LocalParts {
     /// tests remove parts.
     fn recount_with(&self, after_scan: impl FnOnce()) -> u64 {
         let before = *self.changes.lock().unwrap_or_else(PoisonError::into_inner);
-        let Ok(found) = self.scan(false) else {
+        let Ok(found) = self.list() else {
             return self.bytes();
         };
         let bytes = found.iter().map(|p| p.size_bytes).sum();
@@ -516,16 +557,37 @@ fn parse_part_file_name(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Creates `dir` if missing and syncs its parent, so that the new entry survives a crash.
+/// Creates `dir` and its missing ancestors, and syncs the parent of each, so that the new
+/// entries survive a crash.
 fn create_dir_synced(dir: &Path) -> io::Result<()> {
-    if dir.is_dir() {
+    create_dir_synced_with(dir, sync_dir)
+}
+
+/// Like [`create_dir_synced`], syncing with `sync`, which tests record.
+fn create_dir_synced_with(
+    dir: &Path,
+    mut sync: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // Deepest first. The empty path is the current directory of a relative `dir`.
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.is_dir())
+        .collect();
+    if missing.is_empty() {
         return Ok(());
     }
     fs::create_dir_all(dir)?;
-    match dir.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
-        _ => Ok(()),
+    for created in missing {
+        sync(parent_dir(created))?;
     }
+    Ok(())
+}
+
+/// Returns the directory that holds `path`'s entry, `.` for a single relative component.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Makes renames, creations, and deletions in `dir` durable.
@@ -651,16 +713,148 @@ mod tests {
         fs::write(&path, b"partial").unwrap();
         failed.discard_with(|_| Err(io::Error::other("read-only file system")));
         assert!(path.exists());
-        // No uploader gets it, so no removal subtracts bytes that were never added.
+        // No uploader gets it, so no removal subtracts bytes that were never added, and no
+        // recount adds them.
         assert!(parts.list().unwrap().is_empty());
         assert_eq!(parts.bytes(), 0);
+        assert_eq!(parts.recount(), 0);
 
         // Later parts are listed as usual.
         let part = parts.next("a").unwrap();
         fs::write(part.path(), b"part").unwrap();
         part.added(4);
         assert_eq!(parts.list().unwrap().len(), 1);
+        assert_eq!(parts.recount(), 4);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_part_dropped_before_it_is_counted_stays_hidden() {
+        let dir =
+            std::env::temp_dir().join(format!("prom-ingester-dropped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let parts = Arc::new(LocalParts::open(&dir).unwrap());
+
+        // As if the write panicked between the rename and the count: the file may not be durable.
+        let part = parts.next("a").unwrap();
+        fs::write(part.path(), b"part").unwrap();
+        drop(part);
+        assert!(parts.list().unwrap().is_empty());
+        assert_eq!(parts.recount(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tenant_entry_that_is_not_a_directory_is_not_written() {
+        let dir =
+            std::env::temp_dir().join(format!("prom-ingester-not-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let parts = Arc::new(LocalParts::open(&dir).unwrap());
+        fs::write(dir.join(PARTS_DIR).join("file"), b"x").unwrap();
+        let mut entries = vec!["file"];
+        #[cfg(unix)]
+        {
+            // A symlink, which listings and restarts skip.
+            let target = dir.join("elsewhere");
+            fs::create_dir(&target).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join(PARTS_DIR).join("link")).unwrap();
+            entries.push("link");
+        }
+        for tenant in entries {
+            assert!(
+                matches!(parts.next(tenant), Err(Error::UnexpectedFile(_))),
+                "{tenant}"
+            );
+        }
+        // No sequence number was taken or left pending.
+        assert!(parts.lock_seq().pending.is_empty());
+        assert_eq!(parts.next("a").unwrap().seq, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removes_only_its_own_listed_parts() {
+        let dir = std::env::temp_dir().join(format!("prom-ingester-remove-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let parts = Arc::new(LocalParts::open(&dir).unwrap());
+        for _ in 0..2 {
+            let part = parts.next("a").unwrap();
+            fs::write(part.path(), b"part").unwrap();
+            part.added(4);
+        }
+        let listed = parts.list().unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, b"x").unwrap();
+
+        let mut moved = listed[0].clone();
+        moved.path = victim.clone();
+        assert!(matches!(parts.remove(&moved), Err(Error::UnknownPart(_))));
+        let mut escaped = listed[0].clone();
+        escaped.tenant_id = "..".to_owned();
+        assert!(matches!(
+            parts.remove(&escaped),
+            Err(Error::InvalidTenant { .. })
+        ));
+        assert!(victim.exists());
+
+        // A part that is still being written, or that never got its number.
+        let pending = parts.next("a").unwrap();
+        fs::write(pending.path(), b"part").unwrap();
+        for seq in [pending.seq, pending.seq + 1] {
+            let part = Part {
+                tenant_id: "a".to_owned(),
+                seq,
+                path: dir.join(PARTS_DIR).join("a").join(part_file_name(seq)),
+                size_bytes: 4,
+            };
+            assert!(
+                matches!(parts.remove(&part), Err(Error::UnknownPart(_))),
+                "{seq}"
+            );
+        }
+        assert!(pending.path().exists());
+        pending.added(4);
+        assert_eq!(parts.bytes(), 12);
+
+        // The bytes freed come from the file, not from what the caller says.
+        let mut wrong_size = listed[0].clone();
+        wrong_size.size_bytes = 1_000;
+        parts.remove(&wrong_size).unwrap();
+        assert_eq!(parts.bytes(), 8);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn creating_the_data_dir_syncs_every_new_entry() {
+        let base = std::env::temp_dir().join(format!("prom-ingester-mkdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir(&base).unwrap();
+        let dir = base.join("x").join("y").join("z");
+        let mut synced = Vec::new();
+        create_dir_synced_with(&dir, |d| {
+            synced.push(d.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(
+            synced,
+            [base.join("x").join("y"), base.join("x"), base.clone()]
+        );
+
+        // Nothing is created, so nothing is synced.
+        synced.clear();
+        create_dir_synced_with(&dir, |d| {
+            synced.push(d.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert!(synced.is_empty());
+
+        // A relative directory of one component is an entry of the current directory.
+        assert_eq!(parent_dir(Path::new("data")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("a/data")), Path::new("a"));
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

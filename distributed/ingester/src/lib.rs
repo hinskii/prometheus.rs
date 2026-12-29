@@ -26,7 +26,7 @@
 //!
 //! The ingester never serves queries. Uploading parts to object storage and registering them in
 //! the catalog follow in later changes ([#23]); until then parts accumulate on local disk, and
-//! writes are rejected with HTTP 429 once they reach [`IngesterConfig::max_local_bytes`].
+//! writes are rejected with HTTP 503 once they reach [`IngesterConfig::max_local_bytes`].
 //!
 //! [#23]: https://github.com/prometheus-community/prometheus.rs/issues/23
 

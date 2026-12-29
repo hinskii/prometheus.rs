@@ -15,6 +15,7 @@
 //! it to memory, and cutting memory into a local part.
 //!
 //! `op=decode` decodes only, so `op=push` minus `op=decode` is the cost of committing to memory.
+//! `MB/s` counts uncompressed protobuf bytes, as in `prometheus-ingest`'s `rw2_decode`.
 //!
 //! Recommended CLI invocation:
 //! ```sh
@@ -52,8 +53,9 @@ fn len_field(buf: &mut Vec<u8>, field: u64, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-/// A Snappy-compressed request with one sample for each of [`SERIES`] Kubernetes-like series.
-fn request(ts: i64) -> Vec<u8> {
+/// A request with one sample for each of [`SERIES`] Kubernetes-like series: the Snappy-compressed
+/// body, and the length of the uncompressed protobuf.
+fn request(ts: i64) -> (Vec<u8>, u64) {
     let mut symbols: Vec<String> = vec![String::new()];
     let mut symbol = |s: String| -> u64 {
         if let Some(i) = symbols.iter().position(|x| *x == s) {
@@ -99,7 +101,8 @@ fn request(ts: i64) -> Vec<u8> {
     for s in &timeseries {
         len_field(&mut raw, 5, s);
     }
-    snap::raw::Encoder::new().compress_vec(&raw).unwrap()
+    let body = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+    (body, raw.len() as u64)
 }
 
 fn ingester(dir: &std::path::Path) -> Ingester {
@@ -113,7 +116,7 @@ fn ingester(dir: &std::path::Path) -> Ingester {
 
 fn main() {
     let dir = std::env::temp_dir().join(format!("prom-ingester-bench-{}", std::process::id()));
-    let body = request(1_700_000_000_000);
+    let (body, raw_len) = request(1_700_000_000_000);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut suite = Suite::from_env("prometheus-ingester").with_alloc(&ALLOC);
 
@@ -121,7 +124,7 @@ fn main() {
     suite = suite.bench("Rw2Push/series=2k/op=decode", move |b| {
         let mut decoder = Rw2Decoder::new(Rw2Config::default());
         b.report_allocs();
-        b.set_bytes(decode_body.len() as u64);
+        b.set_bytes(raw_len);
         b.reset_timer();
         while b.keep_running() {
             black_box(
@@ -141,7 +144,7 @@ fn main() {
             .push_rw2("team-a", RW2_CONTENT_TYPE, ["snappy"], &push_body)
             .unwrap();
         b.report_allocs();
-        b.set_bytes(push_body.len() as u64);
+        b.set_bytes(raw_len);
         b.reset_timer();
         while b.keep_running() {
             black_box(
@@ -154,16 +157,15 @@ fn main() {
 
     // One op is `REQUESTS_PER_CUT` pushes of new samples and the cut that writes them to a part.
     let cut_dir = dir.join("cut");
-    let bodies: Vec<_> = (0..REQUESTS_PER_CUT as i64)
+    let requests: Vec<_> = (0..REQUESTS_PER_CUT as i64)
         .map(|i| request(1_700_000_000_000 + i * 1_000))
         .collect();
+    let raw_bytes = requests.iter().map(|(_, raw_len)| raw_len).sum();
+    let bodies: Vec<_> = requests.into_iter().map(|(body, _)| body).collect();
     let runtime = &runtime;
     suite = suite.bench("Rw2Push/series=2k/requests=30/op=push_and_cut", move |b| {
         let ingester = ingester(&cut_dir);
-        b.report_allocs();
-        b.set_bytes(bodies.iter().map(|b| b.len() as u64).sum());
-        b.reset_timer();
-        while b.keep_running() {
+        let push_and_cut = || {
             for body in &bodies {
                 ingester
                     .push_rw2("team-a", RW2_CONTENT_TYPE, ["snappy"], body)
@@ -171,6 +173,15 @@ fn main() {
             }
             let report = runtime.block_on(ingester.cut_parts()).unwrap();
             assert_eq!(report.samples, (SERIES * REQUESTS_PER_CUT) as u64);
+        };
+        // Registers the series, creates the tenant's directory, and fills the decoder pool, so
+        // that only steady-state rounds count.
+        push_and_cut();
+        b.report_allocs();
+        b.set_bytes(raw_bytes);
+        b.reset_timer();
+        while b.keep_running() {
+            push_and_cut();
         }
         // Parts pile up during the loop, which `max_local_bytes` allows, so that removing them is
         // not measured. The directory is removed at the end.

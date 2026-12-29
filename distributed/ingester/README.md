@@ -42,8 +42,10 @@ Ingester::push_rw2 (RW 2.0 body) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenan
   evicted. Once three quarters of that are used, tenants that use more than an equal share are
   rejected with 429, so that the last quarter stays with smaller tenants. Requests are rejected
   before they are decoded once less than a 32nd of the memory of all tenants, or of the tenant's
-  sample memory, is left. Full memory or full local parts (`max_local_bytes`) map to 429, so
-  senders retry. New series over a tenant's series memory are rejected with 400, while the
+  sample memory, is left. Full memory of all tenants or full local parts (`max_local_bytes`) map
+  to 503, which Remote Write senders must retry; Prometheus retries 429 only with
+  `retry_on_http_429`, which is off by default, so 429 is kept for the limits of one tenant (its
+  sample memory, its share, and `max_tenants`). New series over a tenant's series memory are rejected with 400, while the
   request's other series are written and counted: retrying would not help until series go idle,
   and would stall the sender's queue. `TenantLimits::max_tenants` (default 1000) bounds the number
   of tenants. While local parts are full, they are recounted from disk every few seconds, in the
@@ -52,16 +54,24 @@ Ingester::push_rw2 (RW 2.0 body) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenan
   samples of all tenants use half of what their series and that last 32nd leave of the table
   memory, the tenants with the most samples are written early, only as many as it takes to get
   below half; series do not count, because writing parts does not free them. After a cut fails,
-  early writes wait for the next tick. A request larger than one table maps to 413.
+  early writes wait for the next tick. While a tenant is being written, its writes do not ask for
+  another early write, and while an early write runs, memory pressure does not ask for another;
+  each asks again when it ends if it is still needed. A request larger than one table maps to 413.
 - Parts are compressed and written on a runtime of their own (`cut_threads`, default a quarter of
   the cores), so that a cut never occupies the threads of the caller.
 - `IngesterConfig::preset` picks how parts are compressed: `compact` (default, Pco for numbers and
   Zstd for strings) or `default` (Vortex's adaptive compressor).
 - `Rw2Config` replica labels drop HA replica labels, so that the samples of all replicas of a
-  series land in one series and duplicate timestamps are kept once.
+  series land in one series. Repeated timestamps of a series are kept once, the last committed,
+  only within one part: when they fall into different parts, both stay until merging or
+  compaction reads the parts in sequence order.
 - A lock file keeps two ingesters off one data directory.
 - `Ingester::close` stops accepting writes and waits for pushes that are committing, so that a
-  last `cut_parts` writes every acknowledged sample.
+  last `cut_parts` writes every acknowledged sample. On shutdown, `run_ingester_cut` runs that
+  last cut while earlier cuts finish, so that a slow tenant does not hold up the others.
+- `Ingester::push_rw2` does not bound the memory of requests: `max_request_bytes`,
+  `max_tenant_request_bytes`, and `max_concurrent_decodes` are enforced by the server that reads
+  request bodies, and library callers must enforce them themselves.
 - The ingester never serves queries.
 
 ## Not done yet
