@@ -22,6 +22,8 @@ prometheus-vortex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "rt-multi-thread", "sync", "time"] }
 tonic.workspace = true
+# The prost codec, to check `DoPut` frames before prost decodes them.
+tonic-prost.workspace = true
 
 [dev-dependencies]
 benchfmt.workspace = true

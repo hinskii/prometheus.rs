@@ -23,10 +23,10 @@ use axum::http::{Request, StatusCode, header};
 use common::{Series, TempDir, read_part, rw2_body};
 use prometheus_ingest::{
     IngestError, RW2_CONTENT_TYPE, Rw2Config, TENANT_HEADER, connect_ingest_client,
-    send_ingest_batch,
+    encode_ingest_flight_data, send_ingest_batch,
 };
 use prometheus_ingester::http::AppState;
-use prometheus_ingester::{Ingester, IngesterConfig, flight};
+use prometheus_ingester::{FLIGHT_FRAME_OVERHEAD, Ingester, IngesterConfig, flight};
 use prometheus_router::{
     FlightForwarder, HttpState, Peer, Router, ShardForwarder, StaticDiscovery, http_router,
 };
@@ -140,8 +140,23 @@ async fn rejects_batches_over_the_limit_with_the_limit() {
         .await
         .unwrap();
 
-    // Over the IPC limit, but within the message limit tonic enforces.
-    let err = send_ingest_batch(&mut client, "team-a", &batch("up", 400, 4))
+    // Bytes of the batch frame: the IPC payload that the ingester limits, and the message that
+    // tonic limits, which is at most a few bytes of protobuf framing more.
+    let payload = |batch: &RecordBatch| {
+        let frames = encode_ingest_flight_data("team-a", batch).unwrap();
+        let frame = frames.last().unwrap();
+        frame.data_header.len() + frame.data_body.len()
+    };
+    let framing = 1 << 10;
+
+    // Over the IPC limit, but within the message limit tonic enforces, so the ingester decides.
+    let within = batch("up", 400, 4);
+    let bytes = payload(&within);
+    assert!(
+        bytes > limit && bytes + framing <= limit + FLIGHT_FRAME_OVERHEAD,
+        "{bytes} bytes"
+    );
+    let err = send_ingest_batch(&mut client, "team-a", &within)
         .await
         .unwrap_err();
     assert!(
@@ -149,7 +164,10 @@ async fn rejects_batches_over_the_limit_with_the_limit() {
         "{err:?}"
     );
     // Over the message limit too, which tonic rejects before reading it.
-    let err = send_ingest_batch(&mut client, "team-a", &batch("up", 4_000, 4))
+    let over = batch("up", 4_000, 4);
+    let bytes = payload(&over);
+    assert!(bytes > limit + FLIGHT_FRAME_OVERHEAD, "{bytes} bytes");
+    let err = send_ingest_batch(&mut client, "team-a", &over)
         .await
         .unwrap_err();
     assert!(
@@ -272,5 +290,34 @@ async fn router_learns_the_batch_limit_and_splits() {
     let cut = server.cut().await;
     assert_eq!(cut.iter().map(|c| c.1).sum::<usize>(), 4_000);
     assert_eq!(cut.iter().map(|c| c.2).sum::<usize>(), 16_000);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn router_reports_what_a_batch_over_the_series_limit_wrote() {
+    let server = FlightIngester::start("flight-series-limit", |c| {
+        c.limits.per_tenant.max_series_bytes = 2 << 10;
+    })
+    .await;
+    let forwarder = FlightForwarder::default();
+    let peer = Peer::new("ingester", server.endpoint.clone());
+
+    // Some of the new series fit in the tenant's series memory, and the rest do not.
+    let err = forwarder
+        .forward(&peer, "team-a", batch("up", 100, 1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err.error, IngestError::InvalidRequest(_)),
+        "{err:?}"
+    );
+    // The written count crossed the stream's trailers, and is what was committed.
+    assert!(
+        err.written_samples > 0 && err.written_samples < 100,
+        "{err:?}"
+    );
+    let cut = server.cut().await;
+    let samples: usize = cut.iter().map(|c| c.2).sum();
+    assert_eq!(samples as u64, err.written_samples);
     server.stop().await;
 }

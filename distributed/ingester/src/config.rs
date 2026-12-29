@@ -62,6 +62,9 @@ pub struct IngesterConfig {
     pub max_local_bytes: u64,
     /// Tenant of requests without a tenant header, and of Arrow Flight streams that name no tenant
     /// in their header or descriptor either.
+    ///
+    /// `prom-router` names a tenant in both, `anonymous` if its write had no `x-scope-orgid`
+    /// header, so this applies only to writes that go straight to the ingester.
     pub default_tenant_id: String,
     /// Compression of local parts.
     pub preset: CompressionPreset,
@@ -125,9 +128,8 @@ pub struct IngesterConfig {
     /// Before it reads each frame, a Flight stream reserves twice this much, plus twice
     /// [`FLIGHT_FRAME_OVERHEAD`], from [`max_request_bytes`](Self::max_request_bytes): enough to
     /// read and decode the largest frame without asking for more. Once the frame arrived it keeps
-    /// only what the frame needs. A larger limit takes fewer round
-    /// trips but lets fewer streams read at once. It is capped by
-    /// [`flight_batch_bytes`](Self::flight_batch_bytes).
+    /// only what the frame needs. A larger limit takes fewer round trips but lets fewer streams
+    /// read at once. It is capped by [`flight_batch_bytes`](Self::flight_batch_bytes).
     pub flight_max_batch_bytes: usize,
 }
 
@@ -155,8 +157,11 @@ pub const MAX_TENANT_SERIES_BYTES: usize = 1 << 30;
 /// `prom-router` splits a write by ingester, so its batches are usually much smaller than this.
 pub const DEFAULT_FLIGHT_MAX_BATCH_BYTES: usize = 4 << 20;
 /// Bytes of an Arrow Flight frame on top of its IPC payload that the ingester accepts and
-/// reserves: the protobuf framing, the `FlightDescriptor`, and the IPC message header.
+/// reserves: the protobuf framing, the `FlightDescriptor`, and `app_metadata`.
 pub const FLIGHT_FRAME_OVERHEAD: usize = 64 << 10;
+/// Smallest request memory of one tenant that admits Arrow Flight frames: twice a frame of a
+/// 1-byte batch and [`FLIGHT_FRAME_OVERHEAD`].
+const MIN_FLIGHT_TENANT_REQUEST_BYTES: usize = 2 * (FLIGHT_FRAME_OVERHEAD + 1);
 /// Default [`IngesterConfig::max_concurrent_cuts`].
 pub const DEFAULT_MAX_CONCURRENT_CUTS: usize = 2;
 /// Default [`TenantLimits::max_tenants`].
@@ -388,12 +393,20 @@ impl IngesterConfig {
                     .to_owned(),
             ));
         }
+        if self.flight_max_batch_bytes == 0 {
+            return Err(Error::InvalidConfig(
+                "flight_max_batch_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        // Each Flight stream reserves twice a frame, and a frame is a batch of at least one byte
+        // and the overhead.
         if self.flight_batch_bytes() == 0 {
             return Err(Error::InvalidConfig(format!(
-                "flight_max_batch_bytes must be greater than zero, and the request memory of one \
-                 tenant, max_tenant_request_bytes or max_request_bytes without the pooled \
-                 decoders, more than {} bytes, twice the overhead of an Arrow Flight frame",
-                2 * FLIGHT_FRAME_OVERHEAD
+                "the request memory of one tenant, the smaller of max_tenant_request_bytes and \
+                 max_request_bytes without the pooled decoders, is {} bytes, less than the {} \
+                 bytes that reading an Arrow Flight frame takes",
+                self.tenant_request_limit(),
+                MIN_FLIGHT_TENANT_REQUEST_BYTES
             )));
         }
         if self.body_timeout.is_zero() || self.queue_timeout.is_zero() {
@@ -557,11 +570,24 @@ mod tests {
         );
         config.validate().unwrap();
 
-        // No room for a batch at all.
-        config.max_tenant_request_bytes = 2 * FLIGHT_FRAME_OVERHEAD;
-        assert_eq!(config.flight_batch_bytes(), 0);
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("flight_max_batch_bytes"), "{err}");
+        // No room for a batch at all, up to the smallest that fits a frame of one byte.
+        for bytes in [
+            2 * FLIGHT_FRAME_OVERHEAD,
+            MIN_FLIGHT_TENANT_REQUEST_BYTES - 1,
+        ] {
+            config.max_tenant_request_bytes = bytes;
+            assert_eq!(config.flight_batch_bytes(), 0);
+            let err = config.validate().unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(
+                    "is {bytes} bytes, less than the {MIN_FLIGHT_TENANT_REQUEST_BYTES} bytes"
+                )),
+                "{err}"
+            );
+        }
+        config.max_tenant_request_bytes = MIN_FLIGHT_TENANT_REQUEST_BYTES;
+        assert_eq!(config.flight_batch_bytes(), 1);
+        config.validate().unwrap();
 
         // A tenant may hold all request memory, but the pooled decoders take part of it, so
         // batches are capped by what is left.
@@ -577,7 +603,10 @@ mod tests {
         let mut zero = IngesterConfig::new("data");
         zero.flight_max_batch_bytes = 0;
         let err = zero.validate().unwrap_err().to_string();
-        assert!(err.contains("flight_max_batch_bytes"), "{err}");
+        assert!(
+            err.contains("flight_max_batch_bytes must be greater than zero"),
+            "{err}"
+        );
     }
 
     #[test]

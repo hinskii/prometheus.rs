@@ -31,7 +31,6 @@ use prometheus_vortex::CompressionPreset;
 
 const DEFAULT_WEB_LISTEN: &str = "0.0.0.0:9090";
 const DEFAULT_FLIGHT_LISTEN: &str = "0.0.0.0:9095";
-const DEFAULT_FLIGHT_MAX_CONCURRENT_STREAMS: u32 = 64;
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_DATA_DIR: &str = "data/";
 const DEFAULT_TENANT_SAMPLES_PERCENT: u8 = 50;
@@ -59,8 +58,10 @@ flags:
   --flight.listen-address=<host:port>       Arrow Flight address for IngestAPI batches from the
                                             router, or \"none\" to disable (default 0.0.0.0:9095)
   --flight.max-batch-bytes=<bytes>          Most IPC payload bytes of one Arrow Flight batch; the
-                                            router splits larger ones. Each stream reserves this
-                                            much request memory per frame (default 4MiB)
+                                            router splits larger ones. Each stream reserves twice
+                                            this plus 128KiB of request memory per frame, and it
+                                            is capped at half of one tenant's request memory
+                                            less 64KiB (default 4MiB)
   --flight.max-concurrent-streams=<n>       Most Arrow Flight streams open at once on one
                                             connection (default 64)
   --web.drain-timeout=<duration>            On shutdown, longest wait for in-flight writes before
@@ -86,7 +87,10 @@ flags:
   --ingester.max-tenants=<n>                Most tenants; writes of further tenants get 429
                                             (default 1000)
   --ingester.default-tenant=<id>            Tenant of writes without X-Scope-OrgID, and of Flight
-                                            streams that name none (default anonymous)
+                                            streams that name none (default anonymous). The
+                                            router always names one, anonymous if its writes
+                                            have no x-scope-orgid, so this applies only to
+                                            writes straight to the ingester
   --ingester.replica-label=<l1,l2,...>      HA replica labels to drop so that replicas
                                             deduplicate; repeatable
   --ingester.cut-threads=<n>                Threads that compress and write parts (default a
@@ -128,7 +132,7 @@ impl Default for CliConfig {
             web_listen: DEFAULT_WEB_LISTEN.to_owned(),
             flight_listen: Some(DEFAULT_FLIGHT_LISTEN.to_owned()),
             flight_max_batch_bytes: DEFAULT_FLIGHT_MAX_BATCH_BYTES,
-            flight_max_concurrent_streams: DEFAULT_FLIGHT_MAX_CONCURRENT_STREAMS,
+            flight_max_concurrent_streams: flight::DEFAULT_MAX_CONCURRENT_STREAMS,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             part_interval: DEFAULT_PART_INTERVAL,

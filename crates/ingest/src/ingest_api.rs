@@ -401,7 +401,8 @@ impl IngestStreamDecoder {
     ///
     /// With `expected`, a stream's schema must match the schema of that [`SchemaConfig`];
     /// without it, any canonical `chunk_hot_variant_v1` schema is accepted. `header_tenant` is the
-    /// stream's validated [`TENANT_HEADER`], see [`parse_tenant_header`]. A tenant in the
+    /// stream's [`TENANT_HEADER`], see [`parse_tenant_header`], and is rejected with
+    /// [`IngestError::InvalidRequest`] if it is not a valid tenant ID. A tenant in the
     /// `FlightDescriptor` path must match it, and without either the tenant is
     /// [`DEFAULT_TENANT_ID`], or the one set with
     /// [`with_default_tenant`](Self::with_default_tenant).
@@ -415,6 +416,9 @@ impl IngestStreamDecoder {
                 "max_batch_bytes must be greater than 0".to_owned(),
             ));
         }
+        if let Some(tenant) = &header_tenant {
+            validate_tenant_id(tenant, &format!("`{TENANT_HEADER}` header"))?;
+        }
         Ok(Self::with_schema(
             max_batch_bytes,
             expected.map(hot_variant_schema),
@@ -424,10 +428,19 @@ impl IngestStreamDecoder {
 
     /// Sets the tenant of a stream that names none, in its [`TENANT_HEADER`] or its
     /// `FlightDescriptor` path, instead of [`DEFAULT_TENANT_ID`].
-    #[must_use]
-    pub fn with_default_tenant(mut self, tenant_id: impl Into<String>) -> Self {
-        self.default_tenant = Some(tenant_id.into());
-        self
+    ///
+    /// Fails with [`IngestError::InvalidConfig`] if `tenant_id` is not a valid tenant ID.
+    pub fn with_default_tenant(
+        mut self,
+        tenant_id: impl Into<String>,
+    ) -> Result<Self, IngestError> {
+        let tenant_id = tenant_id.into();
+        validate_tenant_id(&tenant_id, "default tenant").map_err(|e| match e {
+            IngestError::InvalidRequest(reason) => IngestError::InvalidConfig(reason),
+            e => e,
+        })?;
+        self.default_tenant = Some(tenant_id);
+        Ok(self)
     }
 
     /// Returns the most IPC payload bytes accepted per batch.
@@ -548,7 +561,9 @@ impl IngestStreamDecoder {
                     ));
                 }
                 validate_ipc_buffers(rb_header, msg.data_body.len())?;
-                let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
+                // Shares the frame's buffer instead of copying it. Decoding copies only the IPC
+                // buffers that are not aligned, so a batch holds at most twice its frame.
+                let body = arrow_buffer::Buffer::from(msg.data_body.clone());
                 // `chunk_hot_variant_v1` has no dictionary columns; pass an empty map (no alloc).
                 let empty_dicts = HashMap::new();
                 let batch = arrow_ipc::reader::read_record_batch(
@@ -1301,6 +1316,32 @@ mod tests {
             parse_tenant_header(&non_ascii).unwrap_err().code(),
             Code::InvalidArgument
         );
+    }
+
+    #[test]
+    fn stream_decoder_rejects_invalid_tenants() {
+        for tenant in ["", ".", "..", "a/b", "a b"] {
+            assert!(
+                matches!(
+                    IngestStreamDecoder::new(1024, None, Some(tenant.to_owned())),
+                    Err(IngestError::InvalidRequest(_))
+                ),
+                "header tenant {tenant:?}"
+            );
+            let decoder = IngestStreamDecoder::new(1024, None, None).unwrap();
+            assert!(
+                matches!(
+                    decoder.with_default_tenant(tenant),
+                    Err(IngestError::InvalidConfig(_))
+                ),
+                "default tenant {tenant:?}"
+            );
+        }
+        let decoder = IngestStreamDecoder::new(1024, None, Some("tenant-a".to_owned()))
+            .unwrap()
+            .with_default_tenant("tenant-b")
+            .unwrap();
+        assert_eq!(decoder.max_batch_bytes(), 1024);
     }
 
     #[test]
