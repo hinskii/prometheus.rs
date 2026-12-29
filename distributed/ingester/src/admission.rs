@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use prometheus_ingest::{
-    Compression, DecodeLimits, Rw2Config, ZstdFrameSizes, decoded_len_hint, zstd_frame_sizes,
+    Compression, DecodeLimits, Rw2Config, decoded_len_hint, zstd_content_len_hint,
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -283,18 +283,21 @@ pub(crate) struct DecodeReservation {
 
 impl DecodeReservation {
     /// Estimates what decoding `body` needs from the size its header declares, or, for zstd, from
-    /// the size of the body and the header of its first frame, within the `room` bytes the request
-    /// may still reserve.
+    /// the size of the body and the content size its first frame declares, within the `room`
+    /// bytes the request may still reserve: its tenant's share,
+    /// [`IngesterConfig::max_tenant_request_bytes`] capped at the request memory, less its body.
     ///
     /// What is speculative, the batch, the decompressed size of zstd, and the expanded labels, is
     /// cut down to fit `room`, so that a request is not rejected for an estimate. If decoding hits
-    /// a limit that was cut down, [`widen`](Self::widen) grows it. Only a Snappy request whose
-    /// declared size and least labels do not fit `room` fails, with 413, and so does one whose
-    /// declared size is over [`Rw2Config::max_decoded_bytes`].
+    /// a limit that was cut down, [`widen`](Self::widen) grows it. The least labels are at most
+    /// half of what is left after the decompressed bytes. Only a request whose body and declared
+    /// decompressed size do not fit the share fails at once, with 413, and so does one whose
+    /// declared size is over [`Rw2Config::max_decoded_bytes`]. A request whose labels outgrow
+    /// what fits fails with 413 from the decoder.
     ///
-    /// A zstd request reserves at most half of `room` for its decompressed bytes and batch, and
-    /// the least labels, so that it leaves room for the tenant's other requests and for widening
-    /// whichever limit it hits.
+    /// A request reserves up front at most half of `room`, or its declared decompressed size and
+    /// the least labels if those are more, so that it leaves room for the tenant's other requests
+    /// and for widening whichever limit it hits.
     pub(crate) fn estimate(
         config: &Rw2Config,
         encoding: Compression,
@@ -309,38 +312,40 @@ impl DecodeReservation {
             Some(_) => (0, max.max_decoded_bytes),
             // And it rejects a malformed or impossible Snappy header before it allocates.
             None if encoding == Compression::Snappy => (0, max.max_decoded_bytes),
-            None => return Self::estimate_zstd(&max, body, room),
+            None => return Self::estimate_zstd(config, body, room),
         };
         let after = room.saturating_sub(decoded);
         let least = least_labels(&max, after);
+        // The batch and the labels beyond the least are guesses: keep them within half of the
+        // room, so that a large request does not claim the whole share before it knows it needs
+        // it. Labels grow if decoding reaches them.
+        let speculative = (room / 2).saturating_sub(decoded).max(least).min(after);
         let batch = decoded
             .saturating_mul(BATCH_BYTES_PER_DECODED_BYTE)
-            .min(after.saturating_sub(least));
+            .min(speculative - least);
         let labels = decoded
             .saturating_mul(LABEL_BYTES_PER_DECODED_BYTE)
             .max(MIN_LABEL_BYTES)
             .min(max.max_expanded_label_bytes)
-            .min(after.saturating_sub(batch));
+            .min(speculative - batch);
         let labels = apart(labels, decoded_limit);
         Self::new(DecodeLimits::new(decoded_limit, labels), decoded, batch, 1)
     }
 
-    fn estimate_zstd(max: &DecodeLimits, body: &[u8], room: usize) -> Self {
-        let labels = least_labels(max, room);
+    fn estimate_zstd(config: &Rw2Config, body: &[u8], room: usize) -> Self {
+        let max = config.decode_limits();
+        let labels = least_labels(&max, room);
         let expanded = body.len().saturating_mul(ZSTD_EXPANSION);
         // A content size the first frame declares is what it decompresses to at least. The
         // window is not added: the decoder checks the bytes a frame has produced against the
-        // limit, whatever its window.
-        let floor = match zstd_frame_sizes(body) {
+        // limit, whatever its window. Headers that the decoder rejects declare nothing here.
+        let floor = match zstd_content_len_hint(body, config.max_zstd_window_bytes()) {
             // The decoder rejects a size over its limit before it allocates.
-            Some(ZstdFrameSizes {
-                content_bytes: Some(content),
-                ..
-            }) if content > max.max_decoded_bytes => {
+            Some(content) if content > max.max_decoded_bytes => {
                 let labels = apart(labels, max.max_decoded_bytes);
                 return Self::new(DecodeLimits::new(max.max_decoded_bytes, labels), 0, 0, 1);
             }
-            Some(sizes) => sizes.content_bytes.unwrap_or(0),
+            Some(content) => content,
             None => 0,
         };
         let decoded = expanded
@@ -416,8 +421,9 @@ impl DecodeReservation {
             // Labels are a limit the decoder enforces, so they may take the room of the batch.
             let fits = room.saturating_sub(decoded);
             let labels = apart(
+                // Grow from at least one byte, so that a limit of zero grows too.
                 grow(
-                    limits.max_expanded_label_bytes,
+                    limits.max_expanded_label_bytes.max(1),
                     max.max_expanded_label_bytes,
                 )
                 .min(fits),
@@ -727,7 +733,11 @@ mod tests {
         assert_eq!(capped.bytes, 5 * 64_000 + 2 * MIN_LABEL_BYTES);
         assert!(
             capped
-                .widen(&config, &too_large(2 * MIN_LABEL_BYTES), capped.bytes)
+                .widen(
+                    &config,
+                    &too_large(capped.limits.max_expanded_label_bytes),
+                    capped.bytes
+                )
                 .is_none()
         );
     }
@@ -897,6 +907,60 @@ mod tests {
     }
 
     #[test]
+    fn snappy_estimates_leave_room_for_other_requests() {
+        let config = Rw2Config::default();
+        let too_large =
+            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
+        // The share of one tenant with the default 1 GiB of memory.
+        let share = 128 << 20;
+        // 8 MiB that do not compress, so the body is as large as what it declares.
+        let raw: Vec<u8> = (0..8u32 << 20)
+            .map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()[3])
+            .collect();
+        let snappy = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+        let room = share - snappy.len();
+        let estimate = DecodeReservation::estimate(&config, Compression::Snappy, &snappy, room);
+        assert_eq!(estimate.decoded, raw.len());
+        // At most half of the room, so that while another such request of the tenant holds its
+        // body, this one still gets its reservation, instead of both waiting for each other.
+        assert!(
+            estimate.bytes <= room / 2,
+            "{} > {}",
+            estimate.bytes,
+            room / 2
+        );
+        assert!(2 * snappy.len() + estimate.bytes <= share);
+        assert!(estimate.limits.max_expanded_label_bytes >= MIN_LABEL_BYTES);
+
+        // Labels that outgrow the estimate take the rest of the room.
+        let wider = estimate
+            .widen(
+                &config,
+                &too_large(estimate.limits.max_expanded_label_bytes),
+                room,
+            )
+            .unwrap();
+        assert!(wider.limits.max_expanded_label_bytes > estimate.limits.max_expanded_label_bytes);
+        assert!(wider.bytes <= room);
+    }
+
+    #[test]
+    fn a_label_limit_of_zero_grows() {
+        let config = Rw2Config::default();
+        let too_large =
+            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
+        let raw = vec![7u8; 100 << 10];
+        let snappy = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+        // One byte of room beyond the declared size leaves none for labels.
+        let room = raw.len() + 1;
+        let estimate = DecodeReservation::estimate(&config, Compression::Snappy, &snappy, room);
+        assert_eq!(estimate.limits.max_expanded_label_bytes, 0);
+        let wide = estimate.widen(&config, &too_large(0), room).unwrap();
+        assert_eq!(wide.limits.max_expanded_label_bytes, 1);
+        assert!(wide.bytes <= room);
+    }
+
+    #[test]
     fn zstd_estimates_cover_the_content_size_of_the_first_frame() {
         let config = Rw2Config::default();
         // A small body whose first frame declares an 8 MiB window and no content size reserves
@@ -921,13 +985,19 @@ mod tests {
             DecodeReservation::estimate(&config, Compression::Zstd, &declared, usize::MAX);
         assert_eq!(estimate.limits.max_decoded_bytes, 2 << 20);
 
-        // A declared content size over the limit is rejected at once, not widened.
+        // A declared content size over the limit is rejected at once, not widened. The frame is
+        // not single-segment, whose window would be its content size, over the window limit.
         let mut over = vec![
             0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
-            0xe0, // FHD: Single_Segment=1, 8-byte FCS
+            0xc0, // FHD: Single_Segment=0, 8-byte FCS
+            0x50, // Window_Descriptor: 1 MiB
         ];
         over.extend_from_slice(&(64u64 << 20).to_le_bytes());
+        // Enough bytes for 64 MiB of blocks, or the decoder rejects the header as malformed.
+        over.resize(4096, 0);
         let estimate = DecodeReservation::estimate(&config, Compression::Zstd, &over, usize::MAX);
+        assert_eq!(estimate.decoded, 0);
+        assert_eq!(estimate.bytes, MIN_LABEL_BYTES);
         let max = config.decode_limits().max_decoded_bytes;
         assert_eq!(estimate.limits.max_decoded_bytes, max);
         let too_large =

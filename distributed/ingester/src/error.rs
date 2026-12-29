@@ -135,6 +135,9 @@ pub enum Error {
     /// The ingester was [closed](crate::Ingester::close) for shutdown and accepts no more writes.
     #[error("the ingester is shutting down and accepts no more writes")]
     Closed,
+    /// The ingester has not finished starting and accepts no writes yet.
+    #[error("the ingester is not ready to accept writes yet")]
+    NotReady,
     /// A header of a write request is malformed.
     #[error("{0}")]
     InvalidHeader(String),
@@ -203,6 +206,7 @@ impl Error {
             Self::BodyTimeout(_)
             | Self::FlushBehind { .. }
             | Self::Closed
+            | Self::NotReady
             | Self::LocalPartsFull { .. } => 503,
             Self::TenantOverShare { .. } => 429,
             Self::SeriesLimit { .. } => 400,
@@ -269,6 +273,7 @@ mod tests {
             (Error::BodyRead("x".into()), 400),
             (Error::InvalidHeader("x".into()), 400),
             (Error::Closed, 503),
+            (Error::NotReady, 503),
             (Error::Storage(S::SamplesFull), 429),
             (Error::Storage(S::SeriesFull), 400),
             (

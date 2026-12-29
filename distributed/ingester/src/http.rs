@@ -16,7 +16,7 @@
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody};
@@ -25,6 +25,9 @@ use axum::http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENG
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+/// Header that names the tenant of a write, `x-scope-orgid`, as in `prom-router` and the
+/// `IngestAPI`. Header names are matched case-insensitively.
+pub use prometheus_ingest::TENANT_HEADER;
 use prometheus_ingest::{
     Compression, IngestError, RW2_ACCEPT, RW2_ACCEPT_ENCODING, Rw2ResponseHeaders,
     parse_content_encoding, parse_rw2_content_type,
@@ -33,33 +36,70 @@ use prometheus_ingest::{
 use crate::admission::{DecodeReservation, Reservation};
 use crate::{Error, Ingester, validate_tenant_id};
 
-/// Header that names the tenant of a write. Header names are matched case-insensitively.
-pub const TENANT_HEADER: &str = "X-Prom-Tenant";
+/// Response header of a failing `/-/ready` that says whether the ingester is shutting down, as in
+/// Prometheus.
+const STOPPING_HEADER: &str = "x-prometheus-stopping";
+
+/// Whether the ingester accepts writes, as `/-/ready` reports it. Like Prometheus, it tells a
+/// server that has not finished starting apart from one that is shutting down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Readiness {
+    /// Starting: writes fail with 503, and so does `/-/ready`, with `X-Prometheus-Stopping:
+    /// false`.
+    NotReady = 0,
+    /// Writes are accepted.
+    Ready = 1,
+    /// Shutting down: writes fail with 503, and so does `/-/ready`, with `X-Prometheus-Stopping:
+    /// true`.
+    Stopping = 2,
+}
 
 /// State shared by the HTTP handlers.
 #[derive(Debug)]
 pub struct AppState {
     ingester: Arc<Ingester>,
-    ready: AtomicBool,
+    readiness: AtomicU8,
 }
 
 impl AppState {
-    /// Creates the state for `ingester`. It starts out not ready.
+    /// Creates the state for `ingester`. It starts out [not ready](Readiness::NotReady).
     #[must_use]
     pub fn new(ingester: Arc<Ingester>) -> Self {
         Self {
             ingester,
-            ready: AtomicBool::new(false),
+            readiness: AtomicU8::new(Readiness::NotReady as u8),
         }
     }
 
-    /// Sets what `/-/ready` reports, and whether writes are accepted.
+    /// Sets the state to [`Readiness::Ready`], or back to [`Readiness::NotReady`].
     pub fn set_ready(&self, ready: bool) {
-        self.ready.store(ready, Ordering::Release);
+        let readiness = if ready {
+            Readiness::Ready
+        } else {
+            Readiness::NotReady
+        };
+        self.readiness.store(readiness as u8, Ordering::Release);
     }
 
-    pub(crate) fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+    /// Sets the state to [`Readiness::Stopping`], on shutdown.
+    pub fn set_stopping(&self) {
+        self.readiness
+            .store(Readiness::Stopping as u8, Ordering::Release);
+    }
+
+    /// Returns what `/-/ready` reports, apart from the ingester's own state. A
+    /// [closed](Ingester::close) ingester counts as stopping.
+    #[must_use]
+    pub fn readiness(&self) -> Readiness {
+        if self.ingester.is_closed() {
+            return Readiness::Stopping;
+        }
+        match self.readiness.load(Ordering::Acquire) {
+            1 => Readiness::Ready,
+            2 => Readiness::Stopping,
+            _ => Readiness::NotReady,
+        }
     }
 }
 
@@ -71,8 +111,9 @@ impl AppState {
 ///    `Content-Type` returns 415 with an `Accept` header, and an unsupported `Content-Encoding` 415
 ///    with an `Accept-Encoding` header. Once both are accepted, every response carries the Remote
 ///    Write 2.0 written-count headers, zero unless samples were written. Then its other headers
-///    are checked, and it returns 400 for malformed ones, 503 while the ingester shuts down or the
-///    tenant's samples wait too long for a part, and 429 if memory or local parts are full.
+///    are checked, and it returns 400 for malformed ones, 503 while the ingester starts or shuts
+///    down or the tenant's samples wait too long for a part, and 429 if memory or local parts are
+///    full.
 /// 2. It returns 413 for a `Content-Length` over [`Rw2Config::max_compressed_bytes`] or over what
 ///    one tenant may hold.
 /// 3. Its body is read within [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout),
@@ -99,24 +140,39 @@ async fn healthy() -> &'static str {
     "Prometheus Ingester is Healthy.\n"
 }
 
-/// Fails while writes are not accepted, because the state is not ready or the ingester is closed,
-/// and while cuts fall behind, so that writes go to other ingesters instead of piling up samples
-/// that a crash would lose.
+/// Fails while writes are not accepted, because the ingester is starting or shutting down, and
+/// while cuts fall behind, so that writes go to other ingesters instead of piling up samples that
+/// a crash would lose. Like Prometheus, a failure says in `X-Prometheus-Stopping` whether the
+/// ingester is shutting down.
 async fn ready(State(state): State<Arc<AppState>>) -> Response {
-    if !state.is_ready() || state.ingester.is_closed() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n").into_response();
+    let unavailable = |stopping: &'static str, message: String| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(STOPPING_HEADER, stopping)],
+            message,
+        )
+            .into_response()
+    };
+    match state.readiness() {
+        Readiness::Ready => {}
+        Readiness::NotReady => return unavailable("false", "Service Unavailable\n".to_owned()),
+        Readiness::Stopping => return unavailable("true", "Service Unavailable\n".to_owned()),
     }
     if state.ingester.is_flush_behind() {
         let age = state.ingester.unflushed_age();
-        let message = format!("samples have waited {age:?} to be written to local parts\n");
-        return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+        return unavailable(
+            "false",
+            format!("samples have waited {age:?} to be written to local parts\n"),
+        );
     }
     if state.ingester.is_local_full() {
-        let message = format!(
-            "local parts take up {} bytes, the most allowed\n",
-            state.ingester.local_bytes()
+        return unavailable(
+            "false",
+            format!(
+                "local parts take up {} bytes, the most allowed\n",
+                state.ingester.local_bytes()
+            ),
         );
-        return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
     }
     "Prometheus Ingester is Ready.\n".into_response()
 }
@@ -202,8 +258,10 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
         Ok(headers) => headers,
         Err(response) => return response,
     };
-    if !state.is_ready() {
-        return error_response(&Error::Closed);
+    match state.readiness() {
+        Readiness::Ready => {}
+        Readiness::NotReady => return error_response(&Error::NotReady),
+        Readiness::Stopping => return error_response(&Error::Closed),
     }
     if let Err(e) = validate_tenant_id(&headers.tenant_id)
         .and_then(|()| ingester.check_room(&headers.tenant_id))
@@ -225,7 +283,13 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
 
     // Reserve the body as it arrives, so that a slow client holds only what it sent.
     let mut reservation = ingester.requests().reservation(&headers.tenant_id);
-    let read = read_body(body, headers.content_length, max_body, &mut reservation);
+    let read = read_body(
+        body,
+        headers.content_length,
+        max_body,
+        tenant_limit,
+        &mut reservation,
+    );
     let body = match tokio::time::timeout(config.body_timeout, read).await {
         Ok(Ok(body)) => body,
         Ok(Err(e)) => return error_response(&e),
@@ -294,82 +358,69 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
     }
 }
 
-/// Size of the pieces that a body without a length is read into, and of the steps in which the
-/// memory of any body is reserved as it arrives, see [`read_body`].
+/// Most bytes of a piece that a body is read into, and so of the steps in which its memory is
+/// reserved as it arrives, see [`read_body`].
 const BODY_CHUNK_BYTES: usize = 64 << 10;
 
-/// Reads `body` into one buffer of at most `limit` bytes, whose memory `reservation` holds.
+/// Reads `body` into one buffer of at most `limit` bytes, or of its `content_length` if it has
+/// one, whose memory `reservation` holds. A body over `tenant_limit`, what one tenant may hold,
+/// fails with 413.
 ///
-/// Memory is reserved as bytes arrive, in steps of [`BODY_CHUNK_BYTES`], never before, so that a
-/// client that sends a large `Content-Length` and then trickles its body holds only what it sent.
-///
-/// With a `content_length`, the buffer is allocated for it up front and frames are copied into it
-/// as they arrive. A large allocation is mapped lazily, so its untouched part takes no memory
-/// until it is written. Without one, as for chunked HTTP/1.1 or HTTP/2 bodies, frames are copied
-/// into pieces of [`BODY_CHUNK_BYTES`] as they arrive. Frames are not kept: each may hold on to the
-/// much larger read buffer it was cut from, and a body sent in tiny frames would otherwise cost a
-/// handle per byte. A body of one piece is returned as it is. One of several pieces is copied into
-/// one buffer at the end, each piece freed once it is copied, so that the pieces and the part of
-/// the buffer written so far never take much more than the body. Either way, the reservation is
-/// the body's size once this returns.
+/// Memory is reserved as bytes arrive, never before, so that a client that sends a large
+/// `Content-Length` and then trickles its body holds only what it sent: frames are copied into
+/// pieces of up to [`BODY_CHUNK_BYTES`], each reserved before it is allocated, and none past the
+/// most the body may take, so a limit that is not a multiple of a piece is not reserved beyond.
+/// Frames are not kept: each may hold on to the much larger read buffer it was cut from, and a
+/// body sent in tiny frames would otherwise cost a handle per byte. A body of one piece is
+/// returned as it is. One of several pieces is copied into one buffer at the end, each piece
+/// freed once it is copied, so that the pieces and the part of the buffer written so far never
+/// take much more than the body. Either way, the reservation is the body's size once this
+/// returns.
 async fn read_body(
     mut body: Body,
     content_length: Option<usize>,
     limit: usize,
+    tenant_limit: usize,
     reservation: &mut Reservation,
 ) -> Result<Bytes, Error> {
     let limit = content_length.unwrap_or(limit);
-    let mut buf = Vec::new();
+    // The most the body may take.
+    let most = limit.min(tenant_limit);
     let mut chunks: Vec<Vec<u8>> = Vec::new();
+    // Bytes read, all of them in `chunks`, and bytes reserved for `chunks`.
     let mut len = 0usize;
     let mut reserved = 0usize;
-    if let Some(content_length) = content_length {
-        buf.reserve_exact(content_length);
-    }
     while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
         let frame = frame.map_err(|e| Error::BodyRead(e.to_string()))?;
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        if data.len() > limit - len {
+        if data.len() > most - len {
+            if most < limit {
+                return Err(Error::RequestTooLarge {
+                    bytes: len.saturating_add(data.len()),
+                    limit: tenant_limit,
+                });
+            }
             return Err(IngestError::PayloadTooLarge { limit }.into());
         }
-        if content_length.is_some() {
-            if len + data.len() > reserved {
-                reserved = (len + data.len())
-                    .div_ceil(BODY_CHUNK_BYTES)
-                    .saturating_mul(BODY_CHUNK_BYTES)
-                    .min(limit);
-                reservation.resize(reserved).await?;
-            }
-            len += data.len();
-            buf.extend_from_slice(&data);
-            continue;
-        }
-        len += data.len();
         let mut data = &data[..];
         while !data.is_empty() {
-            let full = chunks
-                .last()
-                .is_none_or(|chunk| chunk.len() == chunk.capacity());
-            if full {
-                let reserved = (chunks.len() + 1).saturating_mul(BODY_CHUNK_BYTES);
-                reservation.resize(reserved).await?;
-                chunks.push(Vec::with_capacity(BODY_CHUNK_BYTES));
+            if len == reserved {
+                // Not zero: what is left of `data` fits within `most`.
+                let piece = BODY_CHUNK_BYTES.min(most - reserved);
+                reservation.resize(reserved + piece).await?;
+                reserved += piece;
+                chunks.push(Vec::with_capacity(piece));
             }
             let Some(chunk) = chunks.last_mut() else {
                 unreachable!("a piece was just added");
             };
-            let n = data.len().min(chunk.capacity() - chunk.len());
+            let n = data.len().min(reserved - len);
             chunk.extend_from_slice(&data[..n]);
+            len += n;
             data = &data[n..];
         }
-    }
-    if content_length.is_some() {
-        // A body shorter than its length keeps only what arrived reserved.
-        buf.shrink_to_fit();
-        reservation.resize(buf.len()).await?;
-        return Ok(Bytes::from(buf));
     }
     if chunks.len() <= 1 {
         let mut chunk = chunks.pop().unwrap_or_default();

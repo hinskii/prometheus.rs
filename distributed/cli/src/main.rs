@@ -279,6 +279,13 @@ mod tests {
             assert_eq!(code, ExitCode::from(2));
             assert!(out.is_empty(), "got: {out}");
             assert!(err.contains("--ingester.replica-label"), "got: {err}");
+
+            // A config the ingester cannot run with is a usage error too, not a startup failure.
+            let (code, out, err) = run(&["ingest", "--ingester.part-interval=0s"]);
+            assert_eq!(code, ExitCode::from(2));
+            assert!(out.is_empty(), "got: {out}");
+            assert!(err.contains("part_interval"), "got: {err}");
+            assert!(err.contains("prometheus-distributed ingest"), "got: {err}");
         } else {
             let (code, out, err) = run(&["ingest"]);
             assert_eq!(code, ExitCode::from(2));

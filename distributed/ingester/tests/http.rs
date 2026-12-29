@@ -23,7 +23,7 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
 use common::{Series, TempDir, rw2_body};
 use prometheus_ingest::{RW2_ACCEPT, RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE};
-use prometheus_ingester::http::{AppState, TENANT_HEADER, router};
+use prometheus_ingester::http::{AppState, Readiness, TENANT_HEADER, router};
 use prometheus_ingester::{DECODER_RETAINED_BYTES, Ingester, IngesterConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -89,7 +89,23 @@ async fn write_commits_samples_for_the_tenant() {
     assert_eq!(headers["x-prometheus-remote-write-histograms-written"], "0");
 
     // Without the header, samples go to the default tenant.
-    let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body)).await;
+    let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body.clone())).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The tenant header is the one `prom-router` and `IngestAPI` use, in any case.
+    assert_eq!(TENANT_HEADER, prometheus_ingest::TENANT_HEADER);
+    let (status, _) = send(
+        &app,
+        raw_write(
+            &[
+                ("Content-Type", RW2_CONTENT_TYPE),
+                ("Content-Encoding", "snappy"),
+                ("X-Scope-OrgID", "team-a"),
+            ],
+            body,
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     ingester.cut_parts().await.unwrap();
@@ -135,9 +151,12 @@ async fn write_maps_errors_to_remote_write_status_codes() {
     let (status, headers) = send(&app, write_request(None, RW2_CONTENT_TYPE, body())).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(headers[SAMPLES_WRITTEN], "0");
-    // Readiness fails too, so that the ingester stops getting writes it would reject.
+    // Readiness fails too, so that the ingester stops getting writes it would reject, but it is
+    // not stopping.
     let ready = Request::get("/-/ready").body(Body::empty()).unwrap();
-    assert_eq!(send(&app, ready).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, headers) = send(&app, ready).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-prometheus-stopping"], "false");
 }
 
 #[tokio::test]
@@ -337,26 +356,59 @@ async fn write_rejects_bodies_over_the_limit() {
 #[tokio::test]
 async fn health_and_readiness() {
     let dir = TempDir::new("http-health");
-    let (state, _) = setup(&dir, |_| {});
+    let ingester = Arc::new(Ingester::open(IngesterConfig::new(dir.path())).unwrap());
+    let state = Arc::new(AppState::new(Arc::clone(&ingester)));
     let app = router(Arc::clone(&state));
     let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+    let write = || {
+        let body = rw2_body(&[Series {
+            labels: UP,
+            samples: &[(1_000, 1.0)],
+        }]);
+        write_request(None, RW2_CONTENT_TYPE, body)
+    };
+    const STOPPING: &str = "x-prometheus-stopping";
 
+    // Starting: not ready, and not stopping either, as in Prometheus.
+    assert_eq!(state.readiness(), Readiness::NotReady);
     assert_eq!(send(&app, get("/-/healthy")).await.0, StatusCode::OK);
-    assert_eq!(send(&app, get("/-/ready")).await.0, StatusCode::OK);
-
-    state.set_ready(false);
-    assert_eq!(send(&app, get("/-/healthy")).await.0, StatusCode::OK);
-    assert_eq!(
-        send(&app, get("/-/ready")).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
+    let (status, headers) = send(&app, get("/-/ready")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[STOPPING], "false");
+    let response = app.clone().oneshot(write()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[SAMPLES_WRITTEN], "0");
+    let message = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&message).contains("not ready"),
+        "{message:?}"
     );
-    let body = rw2_body(&[Series {
-        labels: UP,
-        samples: &[(1_000, 1.0)],
-    }]);
-    let (status, headers) = send(&app, write_request(None, RW2_CONTENT_TYPE, body)).await;
+
+    state.set_ready(true);
+    let (status, headers) = send(&app, get("/-/ready")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key(STOPPING));
+    assert_eq!(send(&app, write()).await.0, StatusCode::NO_CONTENT);
+
+    // Shutting down.
+    state.set_stopping();
+    assert_eq!(send(&app, get("/-/healthy")).await.0, StatusCode::OK);
+    let (status, headers) = send(&app, get("/-/ready")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[STOPPING], "true");
+    let (status, headers) = send(&app, write()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers[SAMPLES_WRITTEN], "0");
+
+    // A closed ingester is stopping, whatever the state says.
+    state.set_ready(true);
+    ingester.close();
+    assert_eq!(state.readiness(), Readiness::Stopping);
+    let (status, headers) = send(&app, get("/-/ready")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[STOPPING], "true");
 }
 
 fn go_request() -> Vec<u8> {
@@ -459,43 +511,99 @@ async fn write_chunked(
          chunked\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await.unwrap();
-    for part in body.chunks(chunk) {
-        stream
-            .write_all(format!("{:x}\r\n", part.len()).as_bytes())
-            .await
-            .unwrap();
-        stream.write_all(part).await.unwrap();
-        stream.write_all(b"\r\n").await.unwrap();
-        stream.flush().await.unwrap();
-    }
-    stream.write_all(b"0\r\n\r\n").await.unwrap();
+    // The server may answer and close the connection before the body is sent, for one too large.
+    let send = async {
+        for part in body.chunks(chunk) {
+            stream
+                .write_all(format!("{:x}\r\n", part.len()).as_bytes())
+                .await?;
+            stream.write_all(part).await?;
+            stream.write_all(b"\r\n").await?;
+            stream.flush().await?;
+        }
+        stream.write_all(b"0\r\n\r\n").await
+    };
+    let _ = send.await;
     read_status(&mut stream).await
+}
+
+/// A write of `count` samples from timestamp `from`, with values that do not compress, so that
+/// 20,000 samples take more than 128 KiB.
+fn many_samples(from: i64, count: i64) -> Vec<u8> {
+    let samples: Vec<_> = (from..from + count)
+        .map(|ts| {
+            (
+                ts,
+                f64::from_bits((ts as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 2),
+            )
+        })
+        .collect();
+    rw2_body(&[Series {
+        labels: UP,
+        samples: &samples,
+    }])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bodies_of_many_frames_are_put_together() {
     let dir = TempDir::new("http-frames");
-    let (state, ingester) = setup(&dir, tight_requests);
-    let addr = serve(state).await;
-    let body = |from: i64| {
-        let samples: Vec<_> = (from..from + 1_000).map(|ts| (ts, 1.0)).collect();
-        rw2_body(&[Series {
-            labels: UP,
-            samples: &samples,
-        }])
-    };
-    assert!(body(0).len() > 4 * 64, "{}", body(0).len());
+    let (state, ingester) = setup(&dir, |_| {});
+    let addr = serve(Arc::clone(&state)).await;
+    let app = router(state);
+    const COUNT: i64 = 20_000;
+    // Several pieces of 64 KiB.
+    assert!(
+        many_samples(0, COUNT).len() > 2 * (64 << 10),
+        "{}",
+        many_samples(0, COUNT).len()
+    );
 
-    // Many frames, and one.
-    for (from, chunk) in [(0, 64), (1_000, usize::MAX)] {
-        let status = write_chunked(addr, "team-a", &body(from), chunk).await;
+    // Many tiny frames, frames that straddle the pieces, and one frame larger than a piece.
+    let mut from = 0;
+    for chunk in [64, 1_000, usize::MAX] {
+        let status = write_chunked(addr, "team-a", &many_samples(from, COUNT), chunk).await;
         assert_eq!(status, "HTTP/1.1 204 No Content", "chunks of {chunk} bytes");
         assert_eq!(ingester.request_bytes(), 0);
+        from += COUNT;
     }
+    // And a body with a length, read into the same pieces.
+    let body = many_samples(from, COUNT);
+    let len = body.len();
+    let mut request = write_request(Some("team-a"), RW2_CONTENT_TYPE, body);
+    request
+        .headers_mut()
+        .insert("Content-Length", len.to_string().parse().unwrap());
+    let (status, headers) = send(&app, request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(headers[SAMPLES_WRITTEN], COUNT.to_string());
+    assert_eq!(ingester.request_bytes(), 0);
+
     ingester.cut_parts().await.unwrap();
     let parts = ingester.list_parts().unwrap();
     assert_eq!(parts.len(), 1);
-    assert_eq!(common::read_part(&parts[0]).await.1, 2_000);
+    assert_eq!(common::read_part(&parts[0]).await.1, 4 * COUNT as usize);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bodies_without_a_length_fit_a_small_tenant_share() {
+    let dir = TempDir::new("http-small-share");
+    // Less than one piece of 64 KiB.
+    let (state, ingester) = setup(&dir, |c| c.max_tenant_request_bytes = 32 << 10);
+    let addr = serve(state).await;
+    let small = rw2_body(&[Series {
+        labels: UP,
+        samples: &[(1_000, 1.0)],
+    }]);
+    let status = write_chunked(addr, "team-a", &small, usize::MAX).await;
+    assert_eq!(status, "HTTP/1.1 204 No Content");
+    assert_eq!(ingester.request_bytes(), 0);
+
+    // A body over the share fails once it gets there, with 413.
+    let large = many_samples(0, 10_000);
+    assert!(large.len() > 32 << 10);
+    let status = write_chunked(addr, "team-a", &large, 1_000).await;
+    assert_eq!(status, "HTTP/1.1 413 Payload Too Large");
+    assert_eq!(ingester.request_bytes(), 0);
 }
 
 /// Sends the headers of a write and all but the last byte of its body, and waits until the
@@ -597,7 +705,8 @@ async fn bodies_reserve_memory_only_as_it_arrives() {
     let addr = serve(Arc::clone(&state)).await;
     let app = router(state);
 
-    // Clients that declare the most their tenant may hold but send nothing hold nothing.
+    // Clients that declare the most their tenant may hold but send only 100 bytes hold one piece
+    // each, not what they declared.
     let mut idle = Vec::new();
     for _ in 0..4 {
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -610,8 +719,13 @@ async fn bodies_reserve_memory_only_as_it_arrives() {
         stream.write_all(&[0; 100]).await.unwrap();
         idle.push(stream);
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(ingester.request_bytes() <= 4 * (64 << 10));
+    for _ in 0..1_000 {
+        if ingester.request_bytes() >= 4 * (64 << 10) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(ingester.request_bytes(), 4 * (64 << 10));
     for tenant in ["idle", "team-a"] {
         let (status, _) = send(&app, small_write(tenant)).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{tenant}");

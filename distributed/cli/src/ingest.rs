@@ -72,7 +72,7 @@ flags:
                                             compressor) (default compact)
   --ingester.max-tenants=<n>                Most tenants; writes of further tenants get 429
                                             (default 1000)
-  --ingester.default-tenant=<id>            Tenant of writes without X-Prom-Tenant
+  --ingester.default-tenant=<id>            Tenant of writes without X-Scope-OrgID
                                             (default anonymous)
   --ingester.replica-label=<l1,l2,...>      HA replica labels to drop so that replicas
                                             deduplicate; repeatable
@@ -154,7 +154,9 @@ pub(crate) fn run_cli(
         }
     };
 
-    match runtime.block_on(serve(&cli, config)) {
+    // Register the signal handlers before anything else, so that a signal during startup ends the
+    // ingester cleanly once it serves instead of killing it.
+    match runtime.block_on(async { serve(&cli, config, shutdown_signal()).await }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
@@ -298,8 +300,13 @@ fn parse_args(
     Ok(Some((cfg, config)))
 }
 
-async fn serve(cli: &CliConfig, config: IngesterConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let drain_timeout = cli.drain_timeout;
+/// Opens the ingester, binds `--web.listen-address`, and serves until `shutdown` completes, see
+/// [`serve_listener`].
+async fn serve(
+    cli: &CliConfig,
+    config: IngesterConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!(
         "memory: {} bytes for samples and series, {} for requests, {} for writing parts",
         config.limits.max_total_bytes,
@@ -315,10 +322,24 @@ async fn serve(cli: &CliConfig, config: IngesterConfig) -> Result<(), Box<dyn st
             ingester.local_bytes()
         );
     }
-
-    let state = Arc::new(AppState::new(Arc::clone(&ingester)));
     // Bind the listener before accepting writes, so that a taken port fails startup.
-    let listener = tokio::net::TcpListener::bind(&cli.web_listen).await?;
+    let listener = tokio::net::TcpListener::bind(&cli.web_listen)
+        .await
+        .map_err(|e| format!("binding --web.listen-address {}: {e}", cli.web_listen))?;
+    let state = Arc::new(AppState::new(Arc::clone(&ingester)));
+    serve_listener(listener, state, ingester, cli.drain_timeout, shutdown).await
+}
+
+/// Serves Remote Write 2.0 for `ingester` on `listener`, with the handlers' `state`, and cuts
+/// parts until `shutdown` completes. Then it marks the ingester as stopping, waits up to
+/// `drain_timeout` for in-flight writes, and cuts all samples in memory into parts.
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    state: Arc<AppState>,
+    ingester: Arc<Ingester>,
+    drain_timeout: Duration,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!(
         "accepting Remote Write 2.0 on http://{}/api/v1/write",
         listener.local_addr()?
@@ -333,10 +354,10 @@ async fn serve(cli: &CliConfig, config: IngesterConfig) -> Result<(), Box<dyn st
     let (draining, drain_started) = tokio::sync::oneshot::channel::<()>();
     let (stop_serving, serving_stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        shutdown_signal().await;
+        shutdown.await;
         eprintln!("shutting down");
         // Reject new writes, then let in-flight ones finish before the last cut.
-        server_state.set_ready(false);
+        server_state.set_stopping();
         let _ = draining.send(());
         let _ = stop_serving.send(true);
     });
@@ -345,6 +366,9 @@ async fn serve(cli: &CliConfig, config: IngesterConfig) -> Result<(), Box<dyn st
         let _ = stopped.wait_for(|stopped| *stopped).await;
     };
     let server = async {
+        // TODO(saswatamcode): #101 Add an HTTP/1 `header_read_timeout` and a connection limit, as
+        // for `route`, so that connections that never finish their headers are bounded like
+        // bodies are by `body_timeout` and `RequestBudget`.
         axum::serve(listener, http::router(state))
             .with_graceful_shutdown(stopped(serving_stopped))
             .await
@@ -387,25 +411,45 @@ async fn serve(cli: &CliConfig, config: IngesterConfig) -> Result<(), Box<dyn st
     Ok(())
 }
 
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                }
+/// Registers handlers for `SIGTERM` and `SIGINT` (Ctrl-C) at once, and returns a future that
+/// completes on either. A handler that cannot be registered is reported on stderr, and that
+/// signal then ends the process without the last cut.
+#[cfg(unix)]
+fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+    let register = |kind: SignalKind, name: &str| match signal(kind) {
+        Ok(signal) => Some(signal),
+        Err(err) => {
+            eprintln!("error: installing the {name} handler: {err}");
+            None
+        }
+    };
+    let terminate = register(SignalKind::terminate(), "SIGTERM");
+    let interrupt = register(SignalKind::interrupt(), "SIGINT");
+    let received = |signal: Option<Signal>| async move {
+        match signal {
+            Some(mut signal) => {
+                signal.recv().await;
             }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    async move {
+        tokio::select! {
+            () = received(terminate) => {}
+            () = received(interrupt) => {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Returns a future that completes on Ctrl-C.
+#[cfg(not(unix))]
+fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
+    async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            eprintln!("error: installing the Ctrl-C handler: {err}");
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -458,6 +502,8 @@ fn split_number(value: &str) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests {
+    use prometheus_ingester::http::Readiness;
+
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Option<CliConfig>, String> {
@@ -604,6 +650,9 @@ mod tests {
                 &["--ingester.replica-label=job"],
                 "--ingester.replica-label",
             ),
+            // Flags that parse but make a config the ingester cannot run with.
+            (&["--ingester.part-interval=0s"], "part_interval"),
+            (&["--ingester.max-memory-bytes=1MiB"], "no memory is left"),
         ] {
             let err = parse(args).unwrap_err();
             assert!(err.contains(want), "{args:?}: {err}");
@@ -625,5 +674,230 @@ mod tests {
         for bad in ["", "GiB", "1GB", "1.5GiB", "18446744073709551615GiB"] {
             assert!(parse_bytes(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A data directory for one test, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "prom-ingest-cli-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A Snappy-compressed Remote Write 2.0 request of one sample of `up`, encoded by hand: the
+    /// symbols `""`, `__name__`, and `up`, and one series that refers to them.
+    fn rw2_body() -> Vec<u8> {
+        let mut sample = vec![0x09]; // Field 1, double value.
+        sample.extend_from_slice(&1.0f64.to_le_bytes());
+        sample.extend_from_slice(&[0x10, 0xe8, 0x07]); // Field 2, timestamp 1000.
+        let mut series = vec![0x0a, 0x02, 0x01, 0x02]; // Field 1, label refs [1, 2].
+        series.push(0x12); // Field 2, the sample.
+        series.push(u8::try_from(sample.len()).unwrap());
+        series.extend_from_slice(&sample);
+        let mut request = Vec::new();
+        for symbol in ["", "__name__", "up"] {
+            request.push(0x22); // Field 4, a symbol.
+            request.push(u8::try_from(symbol.len()).unwrap());
+            request.extend_from_slice(symbol.as_bytes());
+        }
+        request.push(0x2a); // Field 5, the series.
+        request.push(u8::try_from(series.len()).unwrap());
+        request.extend_from_slice(&series);
+        // A Snappy block of one literal: its length, then a literal tag for up to 60 bytes.
+        let len = u8::try_from(request.len()).unwrap();
+        assert!(len <= 60);
+        let mut body = vec![len, (len - 1) << 2];
+        body.extend_from_slice(&request);
+        body
+    }
+
+    const RW2_CONTENT_TYPE: &str = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
+
+    /// Sends the head of a request and `body`, and returns the connection.
+    async fn start_request(
+        addr: std::net::SocketAddr,
+        head: &str,
+        body: &[u8],
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        stream
+    }
+
+    async fn status(mut stream: tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut response = vec![0; 1024];
+        let n = stream.read(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response[..n])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    async fn get(addr: std::net::SocketAddr, path: &str) -> String {
+        let head = format!("GET {path} HTTP/1.1\r\nHost: ingester\r\nConnection: close\r\n\r\n");
+        status(start_request(addr, &head, &[]).await).await
+    }
+
+    /// The head of a write of `len` bytes of body.
+    fn write_head(len: usize) -> String {
+        format!(
+            "POST /api/v1/write HTTP/1.1\r\nHost: ingester\r\nContent-Type: {RW2_CONTENT_TYPE}\r\n\
+             Content-Encoding: snappy\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    /// A served ingester, see [`start`].
+    struct Served {
+        addr: std::net::SocketAddr,
+        state: Arc<AppState>,
+        ingester: Arc<Ingester>,
+        shutdown: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<Result<(), String>>,
+    }
+
+    /// Starts `serve_listener` on a local port for an ingester in `dir`, and returns once
+    /// `/-/ready` succeeds.
+    async fn start(dir: &TempDir, drain_timeout: Duration) -> Served {
+        let ingester = Arc::new(Ingester::open(IngesterConfig::new(&dir.0)).unwrap());
+        let state = Arc::new(AppState::new(Arc::clone(&ingester)));
+        assert_eq!(state.readiness(), Readiness::NotReady);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let ingester = Arc::clone(&ingester);
+            async move {
+                serve_listener(listener, state, ingester, drain_timeout, async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .map_err(|e| e.to_string())
+            }
+        });
+        for _ in 0..1_000 {
+            if get(addr, "/-/ready").await == "HTTP/1.1 200 OK" {
+                return Served {
+                    addr,
+                    state,
+                    ingester,
+                    shutdown,
+                    task,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the ingester never got ready");
+    }
+
+    /// Waits until the ingester holds `bytes` of request memory, that is, has read a body.
+    async fn wait_for_request_bytes(ingester: &Ingester, bytes: usize) {
+        for _ in 0..1_000 {
+            if ingester.request_bytes() >= bytes {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("the request never reserved its body");
+    }
+
+    #[tokio::test]
+    async fn serve_fails_when_the_port_is_taken() {
+        let dir = TempDir::new("taken");
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cli = CliConfig {
+            web_listen: taken.local_addr().unwrap().to_string(),
+            data_dir: dir.0.clone(),
+            ..CliConfig::default()
+        };
+        let config = cli.ingester_config().unwrap();
+        let err = serve(&cli, config, std::future::pending())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("binding --web.listen-address"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_stops_readiness_waits_for_writes_and_cuts_them() {
+        let dir = TempDir::new("shutdown");
+        let Served {
+            addr,
+            state,
+            ingester,
+            shutdown,
+            task,
+        } = start(&dir, Duration::from_secs(30)).await;
+        assert_eq!(state.readiness(), Readiness::Ready);
+        let body = rw2_body();
+        let written = start_request(addr, &write_head(body.len()), &body).await;
+        assert_eq!(status(written).await, "HTTP/1.1 204 No Content");
+
+        // A write still in flight holds off the last cut, while `/-/ready` says it is stopping.
+        let slow = start_request(addr, &write_head(body.len()), &body[..1]).await;
+        wait_for_request_bytes(&ingester, 1).await;
+        shutdown.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state.readiness(), Readiness::Stopping);
+        assert!(!task.is_finished(), "returned before the write finished");
+        assert!(ingester.list_parts().unwrap().is_empty());
+
+        // Once it finishes, the samples in memory are cut and the ingester stops.
+        drop(slow);
+        let result = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("shutdown hung after the write finished")
+            .unwrap();
+        assert_eq!(result, Ok(()));
+        assert!(ingester.is_closed());
+        let parts = ingester.list_parts().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].tenant_id, DEFAULT_TENANT_ID);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_cuts_without_writes_that_outlast_the_drain_timeout() {
+        let dir = TempDir::new("drain");
+        let Served {
+            addr,
+            ingester,
+            shutdown,
+            task,
+            ..
+        } = start(&dir, Duration::from_millis(200)).await;
+        let body = rw2_body();
+        let written = start_request(addr, &write_head(body.len()), &body).await;
+        assert_eq!(status(written).await, "HTTP/1.1 204 No Content");
+
+        // A client that never finishes its write does not hold off the last cut.
+        let _slow = start_request(addr, &write_head(body.len()), &body[..1]).await;
+        wait_for_request_bytes(&ingester, 1).await;
+        shutdown.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("shutdown waited for a write past the drain timeout")
+            .unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(ingester.list_parts().unwrap().len(), 1);
     }
 }
