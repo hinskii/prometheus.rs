@@ -241,6 +241,9 @@ pub(crate) struct Inner {
     /// series.
     #[cfg(test)]
     between_free_parts: EvictHook,
+    /// Runs after an eviction marked itself stopped, while it returns.
+    #[cfg(test)]
+    after_evict_stop: EvictHook,
 }
 
 /// See [`Inner::evict_idle`].
@@ -256,7 +259,8 @@ struct EvictState {
     epoch_pending: bool,
 }
 
-/// Lets later calls of [`Inner::evict_idle`] evict again if a pass panics.
+/// Lets later calls of [`Inner::evict_idle`] evict again if a pass panics. Forgotten when the
+/// eviction stops normally, because another may have started by the time it is dropped.
 struct EvictRunning<'a>(&'a Inner);
 
 impl Drop for EvictRunning<'_> {
@@ -334,6 +338,8 @@ impl MemTable {
             between_scan_parts: EvictHook::default(),
             #[cfg(test)]
             between_free_parts: EvictHook::default(),
+            #[cfg(test)]
+            after_evict_stop: EvictHook::default(),
         };
         Self {
             inner: Arc::new(inner),
@@ -540,7 +546,7 @@ impl Inner {
             }
             state.running = true;
         }
-        let _running = EvictRunning(self);
+        let running = EvictRunning(self);
         loop {
             self.evict_idle_once();
             #[cfg(test)]
@@ -550,6 +556,11 @@ impl Inner {
             let mut state = self.evict_state();
             if !std::mem::take(&mut state.requested) {
                 state.running = false;
+                drop(state);
+                // Another eviction may start from here on, and the guard would mark it stopped.
+                std::mem::forget(running);
+                #[cfg(test)]
+                self.after_evict_stop.run();
                 return;
             }
         }
@@ -1610,6 +1621,53 @@ mod tests {
         assert_eq!(table.inner.registry().num_slots(), ids.len());
         assert_eq!(flush_all(&table).len(), 1);
         assert!(table.is_unused(), "retired series were not freed");
+    }
+
+    /// An eviction starts right after another one stopped, and is still running when that one
+    /// returns. Returning must not mark the new one stopped, or a third could run beside it.
+    #[test]
+    fn a_stopping_eviction_leaves_the_next_one_running() {
+        let table = table(EVICT_AT_ONCE);
+        for id in 0..2 * EVICT_SCAN_SLOTS {
+            let id = id.to_string();
+            table.register("up", [("id", id.as_str())]).unwrap();
+        }
+        let (in_scan, scanning) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let resumed = Mutex::new(resumed);
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_scan = Arc::clone(&armed);
+        table.inner.between_scan_parts.set(move || {
+            if armed_scan.swap(false, Ordering::Relaxed) {
+                in_scan.send(()).unwrap();
+                resumed.lock().unwrap().recv().unwrap();
+            }
+        });
+        let inner = Arc::downgrade(&table.inner);
+        let next = Arc::new(Mutex::new(None));
+        let started = Arc::clone(&next);
+        let mut first = true;
+        table.inner.after_evict_stop.set(move || {
+            if std::mem::take(&mut first) {
+                // Registered again, so that the next eviction has slots to scan.
+                let inner = inner.upgrade().unwrap();
+                for id in 0..2 * EVICT_SCAN_SLOTS {
+                    let id = id.to_string();
+                    inner.register("up", [("id", id.as_str())]).unwrap();
+                }
+                armed.store(true, Ordering::Relaxed);
+                *started.lock().unwrap() = Some(thread::spawn(move || inner.evict_idle()));
+                scanning.recv().unwrap();
+            }
+        });
+        table.evict_idle();
+        assert!(
+            table.inner.evict_state().running,
+            "the next eviction was marked stopped"
+        );
+        resume.send(()).unwrap();
+        next.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(!table.inner.evict_state().running);
     }
 
     /// A flush finishes while another eviction runs, after that one kept the retired series because
