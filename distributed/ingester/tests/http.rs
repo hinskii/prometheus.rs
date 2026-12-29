@@ -149,7 +149,7 @@ async fn write_maps_errors_to_remote_write_status_codes() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     ingester.cut_parts().await.unwrap();
     let (status, headers) = send(&app, write_request(None, RW2_CONTENT_TYPE, body())).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers[SAMPLES_WRITTEN], "0");
     // Readiness fails too, so that the ingester stops getting writes it would reject, but it is
     // not stopping.
@@ -815,5 +815,18 @@ async fn writes_with_more_labels_than_estimated_are_decoded_again() {
         String::from_utf8_lossy(&message)
     );
     assert_eq!(headers["x-prometheus-remote-write-samples-written"], "64");
+    assert_eq!(ingester.request_bytes(), 0);
+
+    // Labels that outgrow all a tenant may hold cannot fit on a retry either, so they return
+    // 413, not the 429 of a limit that was only tightened for this request.
+    let dir = TempDir::new("http-labels-share");
+    let (state, ingester) = setup(&dir, |config| config.max_tenant_request_bytes = 1 << 20);
+    let app = router(state);
+    let (status, _) = send(
+        &app,
+        write_request(None, RW2_CONTENT_TYPE, rw2_body(&series)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(ingester.request_bytes(), 0);
 }
