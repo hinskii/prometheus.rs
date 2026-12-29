@@ -54,7 +54,7 @@ pub use otap_flight::{
 };
 pub use prometheus_schema::{FileMeta, PromBatch, SchemaConfig};
 pub use rw2::{
-    DEFAULT_MAX_EXPANDED_LABEL_BYTES, DecodeLimits, HEADER_WRITTEN_EXEMPLARS,
+    DEFAULT_MAX_EXPANDED_LABEL_BYTES, DecodeLimit, DecodeLimits, HEADER_WRITTEN_EXEMPLARS,
     HEADER_WRITTEN_HISTOGRAMS, HEADER_WRITTEN_SAMPLES, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
 };
 pub use schema::{IngestConfig, IngestStats};

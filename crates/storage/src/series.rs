@@ -14,7 +14,7 @@
 //! Series registry that maps label sets to small integer indexes.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -264,8 +264,8 @@ pub(crate) struct SeriesRegistry {
     num_states: usize,
     /// Free slots. The lowest is reused first, so that the last ones stay free and can be removed.
     free: BinaryHeap<Reverse<u32>>,
-    /// Slots that were retired together. Some may have been revived since.
-    retired: Vec<u32>,
+    /// Slots that were retired together, lowest first. Some may have been revived since.
+    retired: VecDeque<u32>,
     /// Last, so that it is dropped after everything that it counts is freed.
     budget: Budget,
 }
@@ -278,7 +278,7 @@ impl SeriesRegistry {
             states: Arc::new(SlotStates::new()),
             num_states: 0,
             free: BinaryHeap::new(),
-            retired: Vec::new(),
+            retired: VecDeque::new(),
             budget,
         }
     }
@@ -403,21 +403,22 @@ impl SeriesRegistry {
             if slot.labels.is_some() && Duration::from_millis(idle_ms) >= idle_timeout {
                 let index = index as u32;
                 self.states.set(index, self.states.get(index) | RETIRED);
-                self.retired.push(index);
+                self.retired.push_back(index);
             }
         }
         end.max(start)
     }
 
-    /// Frees up to `max` retired slots that have not been revived. Once none are left, shrinks the
-    /// registry if few slots are used, and returns true.
+    /// Frees up to `max` retired slots that have not been revived, lowest first. Once none are
+    /// left, shrinks the registry if few slots are used, and returns true.
     ///
     /// Freeing in parts lets the caller release the lock in between, like
-    /// [`retire_idle`](Self::retire_idle). Nothing may hold samples from before the slots were
-    /// retired.
+    /// [`retire_idle`](Self::retire_idle). Freeing the lowest slots first means that series
+    /// registered in between reuse those, and leave the last slots free for [`shrink`](Self::shrink).
+    /// Nothing may hold samples from before the slots were retired.
     pub(crate) fn free_retired(&mut self, max: usize) -> bool {
-        let start = self.retired.len().saturating_sub(max);
-        for index in self.retired.drain(start..) {
+        let end = self.retired.len().min(max);
+        for index in self.retired.drain(..end) {
             let state = self.states.get(index);
             if state & RETIRED == 0 {
                 continue;
@@ -436,6 +437,9 @@ impl SeriesRegistry {
         if !self.retired.is_empty() {
             return false;
         }
+        // Its peak would otherwise stay allocated, without counting in the budget once `shrink`
+        // releases the slots.
+        self.retired.shrink_to_fit();
         self.shrink();
         true
     }
@@ -619,6 +623,7 @@ mod tests {
         assert_eq!(registry.num_slots(), 4);
         assert!(registry.slots.capacity() < 10 && registry.by_id.capacity() < 10);
         assert!(registry.free.capacity() < 10);
+        assert_eq!(registry.retired.capacity(), 0);
         let small = 2 * label_bytes + 4 * SLOT_BYTES + 996 * STATE_BYTES;
         assert_eq!(registry.bytes(), small);
         assert_eq!(registry.get(&labels("m003"), 2).unwrap(), Some((3, 0)));

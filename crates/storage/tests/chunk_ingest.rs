@@ -898,24 +898,39 @@ const SEGMENT_LEN: usize = 1024;
 /// Bytes reserved per segment: 20 bytes per sample plus a fixed overhead.
 const SEGMENT_BYTES: usize = SEGMENT_LEN * 20 + 256;
 
-/// A batch of series `up{instance="pod-NNN"}` for each row in `rows`, each with `samples`
-/// samples whose values are the row number.
-fn pods_batch(cfg: &SchemaConfig, rows: std::ops::Range<usize>, samples: i64) -> RecordBatch {
+/// Samples of row `row` in [`pods_batch`]: timestamps that no other row has, and the row number as
+/// values.
+fn pod_samples(row: usize, samples: usize) -> Vec<(i64, f64)> {
+    let start = (row * 10_000) as i64;
+    (0..samples as i64)
+        .map(|i| (start + i, row as f64))
+        .collect()
+}
+
+/// A batch of series `up{instance="pod-NNN"}` for each row in `rows`, with
+/// [`pod_samples`]`(row, samples)` each.
+fn pods_batch(
+    cfg: &SchemaConfig,
+    rows: impl IntoIterator<Item = usize>,
+    samples: usize,
+) -> RecordBatch {
     let mut b = ChunkBatchBuilder::new(cfg.clone());
     for row in rows {
         let instance = format!("pod-{row:03}");
         b.push_series(
             "up",
             [("instance", instance.as_str())],
-            (0..samples).map(|ts| Sample::new(ts, row as f64)),
+            pod_samples(row, samples)
+                .into_iter()
+                .map(|(ts, value)| Sample::new(ts, value)),
         )
         .unwrap();
     }
     b.finish().unwrap().batch
 }
 
-/// Flushes `table` and returns, for each series, its row number and sample values.
-fn flushed_pods(table: &MemTable) -> Vec<(usize, Vec<f64>)> {
+/// Flushes `table` and returns, for each series, its row number and samples.
+fn flushed_pods(table: &MemTable) -> Vec<(usize, Vec<(i64, f64)>)> {
     table.rotate();
     let sealed = table.next_flush().unwrap();
     let built = sealed.build().unwrap().batch;
@@ -925,9 +940,12 @@ fn flushed_pods(table: &MemTable) -> Vec<(usize, Vec<f64>)> {
         .enumerate()
         .map(|(i, (_, labels))| {
             let row = labels[0].1["pod-".len()..].parse().unwrap();
-            let values = samples.value(i);
-            let values = values.as_struct().column(1).as_primitive::<Float64Type>();
-            (row, values.values().to_vec())
+            let chunk = samples.value(i);
+            let chunk = chunk.as_struct();
+            let timestamps = chunk.column(0).as_primitive::<TimestampMillisecondType>();
+            let values = chunk.column(1).as_primitive::<Float64Type>();
+            let pairs = timestamps.values().iter().copied();
+            (row, pairs.zip(values.values().iter().copied()).collect())
         })
         .collect();
     sealed.finish();
@@ -940,9 +958,11 @@ fn append_chunk_batch_partial_keeps_known_series_after_rejected_rows() {
     // Room for a few series only, so registration fails partway through the batch.
     let limits = Limits::new(4 << 20, 65_536, 2 << 10);
     let cfg = SchemaConfig::default();
-    // Whole batches, and slices whose sample offsets do not start at zero.
-    for from in [0, 20] {
-        let batch = pods_batch(&cfg, 0..100, 2);
+    // Whole batches, and slices whose sample offsets do not start at zero. With 600 samples per
+    // row, the staged rows cross segments, with rejected rows in between.
+    for (from, samples) in [(0, 2), (20, 2), (0, 600), (20, 600)] {
+        let case = format!("from={from} samples={samples}");
+        let batch = pods_batch(&cfg, 0..100, samples);
         let batch = batch.slice(from, batch.num_rows() - from);
         let table = MemTable::new(cfg.clone(), limits);
         // Registered before, so it is accepted although it comes after rows that are rejected.
@@ -950,22 +970,74 @@ fn append_chunk_batch_partial_keeps_known_series_after_rejected_rows() {
 
         let mut app = table.appender();
         let staged = app.append_chunk_batch_partial(&batch).unwrap();
-        assert!(staged.rejected_series > 0, "{from}");
+        assert!(staged.rejected_series > 0, "{case}");
+        assert_eq!(staged.rejected_samples, staged.rejected_series * samples);
         app.commit();
 
         let pods = flushed_pods(&table);
         assert_eq!(pods.len(), batch.num_rows() - staged.rejected_series);
+        assert_eq!(pods.len() * samples, staged.samples, "{case}");
         let (last, _) = pods.last().unwrap();
-        assert_eq!(*last, 90, "{from}: {pods:?}");
+        assert_eq!(*last, 90, "{case}: {pods:?}");
         assert!(
             pods[pods.len() - 2].0 < 89,
-            "{from}: the rows are not contiguous"
+            "{case}: the rows are not contiguous"
         );
-        for (row, values) in &pods {
-            assert!(*row >= from, "{from}: {row}");
-            assert_eq!(values, &[*row as f64; 2], "{from}: row {row}");
+        if samples == 600 {
+            assert!(staged.samples > 1024, "{case}: stayed in one segment");
+        }
+        for (row, got) in &pods {
+            assert!(*row >= from, "{case}: {row}");
+            assert_eq!(got, &pod_samples(*row, samples), "{case}: row {row}");
         }
     }
+}
+
+#[test]
+fn append_chunk_batch_partial_stages_nothing_if_every_row_is_rejected() {
+    // No room for any series.
+    let limits = Limits::new(4 << 20, 65_536, 1);
+    let cfg = SchemaConfig::default();
+    let table = MemTable::new(cfg.clone(), limits);
+    let mut app = table.appender();
+    let staged = app
+        .append_chunk_batch_partial(&pods_batch(&cfg, 0..10, 300))
+        .unwrap();
+    assert_eq!(
+        (
+            staged.samples,
+            staged.rejected_series,
+            staged.rejected_samples
+        ),
+        (0, 10, 3000)
+    );
+    assert!(app.is_empty());
+    assert_eq!(table.sample_bytes(), 0);
+    app.commit();
+    assert_eq!(table.len(), 0);
+}
+
+#[test]
+fn append_chunk_batch_partial_rejects_every_row_of_a_series_that_does_not_fit() {
+    let limits = Limits::new(4 << 20, 65_536, 2 << 10);
+    let cfg = SchemaConfig::default();
+    // Row 99 comes twice, once more after row 0, which fits.
+    let rows = (0..100).chain([99, 0]);
+    let batch = pods_batch(&cfg, rows, 2);
+    let table = MemTable::new(cfg, limits);
+    let mut app = table.appender();
+    let staged = app.append_chunk_batch_partial(&batch).unwrap();
+    app.commit();
+
+    let pods = flushed_pods(&table);
+    let accepted = pods.len();
+    // Both rows of 99 count, and both of 0 are staged.
+    assert_eq!(staged.rejected_series, 102 - (accepted + 1), "{staged:?}");
+    assert_eq!(staged.rejected_samples, 2 * staged.rejected_series);
+    assert_eq!(staged.samples, 2 * (accepted + 1));
+    assert!(pods.iter().all(|(row, _)| *row != 99), "{pods:?}");
+    // The two rows of 0 have the same samples, which are deduplicated into one row.
+    assert_eq!(pods[0], (0, pod_samples(0, 2)));
 }
 
 #[test]

@@ -20,8 +20,8 @@
 //! ```
 
 use std::hint::black_box;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -358,12 +358,19 @@ fn main() {
     suite = suite.bench("RegisterDuringEvict/series=1m", move |b| {
         let (table, ids) = many_series();
         let stop = AtomicBool::new(false);
+        let started = Barrier::new(2);
         thread::scope(|scope| {
             scope.spawn(|| {
+                started.wait();
                 while !stop.load(Ordering::Relaxed) {
                     black_box(table.rotate());
                 }
             });
+            // Stops the evicting thread even if registering panics, so that the scope can join it.
+            let _stop = StopOnDrop(&stop);
+            // Start timing once the thread is up, so that short runs overlap with evictions and do
+            // not count its startup allocations.
+            started.wait();
             b.report_allocs();
             b.reset_timer();
             let mut i = 0;
@@ -372,11 +379,19 @@ fn main() {
                 black_box(table.register("up", [("id", id)]).expect("register series"));
                 i = i.wrapping_add(7_919);
             }
-            stop.store(true, Ordering::Relaxed);
         });
     });
 
     suite.run();
+}
+
+/// Sets a flag when dropped, also while unwinding.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Series of the eviction benchmarks.
