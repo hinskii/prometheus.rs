@@ -799,12 +799,21 @@ async fn writes_with_more_labels_than_estimated_are_decoded_again() {
     let request = common::rw2_request(&series);
     assert!(request.len() * 16 < 64 * big.len());
 
-    let (status, headers) = send(
-        &app,
-        write_request(None, RW2_CONTENT_TYPE, rw2_body(&series)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    let response = app
+        .clone()
+        .oneshot(write_request(None, RW2_CONTENT_TYPE, rw2_body(&series)))
+        .await
+        .unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    let message = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&message)
+    );
     assert_eq!(headers["x-prometheus-remote-write-samples-written"], "64");
     assert_eq!(ingester.request_bytes(), 0);
 }
