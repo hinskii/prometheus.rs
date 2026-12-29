@@ -84,26 +84,44 @@ pub async fn run_ingester_cut(
     }
     // A write that commits after this would be acknowledged and then lost with the process.
     ingester.close();
-    // Let running cuts finish first, so that they do not take over tables that the last cut
-    // seals. The last cut would wait for their tenants anyway.
-    while let Some(done) = cuts.join_next().await {
-        report(done.map_err(Error::from).and_then(|(_, cut)| cut));
-    }
-    let mut attempt = 1;
-    loop {
-        match ingester.cut_parts().await {
-            Ok(cut) => return Ok(cut),
-            Err(e) if attempt < LAST_CUT_ATTEMPTS => {
-                eprintln!(
-                    "error: cutting local parts before exit (attempt {attempt} of \
-                     {LAST_CUT_ATTEMPTS}): {e}"
-                );
-                tokio::time::sleep(LAST_CUT_RETRY_DELAY).await;
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
+    finish(&ingester, cuts).await
+}
+
+/// Cuts one last time while the `cuts` still running finish, and waits for both.
+///
+/// They run at the same time, so that a tenant whose part is slow to write does not keep the
+/// others from being cut before the grace period ends. The last cut seals every tenant's table;
+/// for a tenant that a running cut still writes, it waits for that cut and then writes what is
+/// left, including tables whose write failed in it. A running cut may write some of the tables
+/// the last cut sealed, which the returned report then does not count.
+async fn finish(
+    ingester: &Ingester,
+    mut cuts: JoinSet<(u64, Result<CutReport>)>,
+) -> Result<CutReport> {
+    let running = async {
+        while let Some(done) = cuts.join_next().await {
+            report(done.map_err(Error::from).and_then(|(_, cut)| cut));
         }
-    }
+    };
+    let last = async {
+        let mut attempt = 1;
+        loop {
+            match ingester.cut_parts().await {
+                Ok(cut) => return Ok(cut),
+                Err(e) if attempt < LAST_CUT_ATTEMPTS => {
+                    eprintln!(
+                        "error: cutting local parts before exit (attempt {attempt} of \
+                         {LAST_CUT_ATTEMPTS}): {e}"
+                    );
+                    tokio::time::sleep(LAST_CUT_RETRY_DELAY).await;
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let ((), last) = tokio::join!(running, last);
+    last
 }
 
 /// Whether full tables are flushed between ticks.
@@ -171,7 +189,64 @@ fn report(result: Result<CutReport>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use prometheus_ingest::RW2_CONTENT_TYPE;
+
     use super::*;
+    use crate::IngesterConfig;
+
+    #[tokio::test]
+    async fn the_last_cut_does_not_wait_for_a_slow_tenant() {
+        let dir =
+            std::env::temp_dir().join(format!("prom-ingester-last-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ingester = Arc::new(Ingester::open(IngesterConfig::new(&dir)).unwrap());
+        // Encoded by Go Prometheus `writev2`, see crates/ingest/tools/rw2-fixtures.
+        let body = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/ingest/rw2/basic.snappy.bin"
+        ));
+        for tenant in ["slow", "fast"] {
+            ingester
+                .push_rw2(tenant, RW2_CONTENT_TYPE, ["snappy"], body)
+                .unwrap();
+        }
+        ingester.close();
+
+        // A cut still writes a part of `slow` when shutdown starts.
+        let busy = ingester.tenant_cut("slow").lock().await;
+        let (written, slow_written) = tokio::sync::oneshot::channel::<()>();
+        let mut cuts = JoinSet::new();
+        cuts.spawn(async move {
+            let _ = slow_written.await;
+            (0, Ok(CutReport::default()))
+        });
+        let finished = tokio::spawn({
+            let ingester = Arc::clone(&ingester);
+            async move { finish(&ingester, cuts).await }
+        });
+
+        let tenants = || -> Vec<String> {
+            let parts = ingester.list_parts().unwrap();
+            parts.into_iter().map(|p| p.tenant_id).collect()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while tenants().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the last cut waited for the slow tenant"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(tenants(), ["fast"]);
+
+        drop(busy);
+        written.send(()).unwrap();
+        let report = finished.await.unwrap().unwrap();
+        assert_eq!(report.parts, 2);
+        assert_eq!(tenants(), ["fast", "slow"]);
+        drop(ingester);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn only_a_cut_started_after_a_failure_turns_early_flushes_back_on() {

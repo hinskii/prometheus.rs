@@ -181,7 +181,8 @@ async fn cut_loop_flushes_sealed_tables_before_the_next_tick() {
                     break;
                 }
             }
-            Err(e) if e.http_status_code() == 429 => {
+            // Full sample memory of the tenant, or full memory of all tenants.
+            Err(e) if matches!(e.http_status_code(), 429 | 503) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Err(e) => panic!("{e}"),

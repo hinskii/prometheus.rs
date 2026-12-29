@@ -15,12 +15,14 @@
 
 mod common;
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-use common::{Series, TempDir, read_part, rw2_body};
-use prometheus_ingest::RW2_CONTENT_TYPE;
+use common::{Series, TempDir, read_part, read_rows, rw2_body};
+use prometheus_ingest::{IngestConfig, RW2_CONTENT_TYPE, Rw2Config};
 use prometheus_ingester::{Error, Ingester, IngesterConfig};
 use prometheus_vortex::TEMP_FILE_PREFIX;
+use serde::Deserialize;
 
 const UP: &[(&str, &str)] = &[("__name__", "up"), ("job", "api"), ("instance", "a:9090")];
 const UP_B: &[(&str, &str)] = &[("__name__", "up"), ("job", "api"), ("instance", "b:9090")];
@@ -38,6 +40,77 @@ fn push(
     ingester
         .push_rw2(tenant_id, RW2_CONTENT_TYPE, ["snappy"], &body)
         .map(|written| written.written_samples)
+}
+
+/// `expected.json` of the Go Remote Write 2.0 fixtures in `testdata/ingest/rw2`.
+#[derive(Deserialize)]
+struct ExpectedFixture {
+    written_samples: u64,
+    rows: Vec<ExpectedRow>,
+}
+
+#[derive(Deserialize)]
+struct ExpectedRow {
+    name: String,
+    timestamp_ms: i64,
+    value_bits: u64,
+    labels: BTreeMap<String, String>,
+}
+
+/// A sample with its series: metric name, labels, and timestamp, and the bits of its value.
+type Samples = BTreeMap<(String, BTreeMap<String, String>, i64), u64>;
+
+#[tokio::test]
+async fn go_fixtures_are_cut_into_parts_with_their_samples_and_labels() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ingest/rw2");
+    let expected: ExpectedFixture =
+        serde_json::from_slice(&std::fs::read(fixtures.join("expected.json")).unwrap()).unwrap();
+    // A series repeats a timestamp with the same value, which a part keeps once.
+    let mut want = Samples::new();
+    for row in &expected.rows {
+        let key = (row.name.clone(), row.labels.clone(), row.timestamp_ms);
+        if let Some(bits) = want.insert(key, row.value_bits) {
+            assert_eq!(bits, row.value_bits, "{}", row.name);
+        }
+    }
+    assert!(want.len() < expected.rows.len());
+
+    let dir = TempDir::new("go-fixtures");
+    let mut config = IngesterConfig::new(dir.path());
+    // As in the Go encoder, which writes two HA replicas of one series.
+    config.rw2 = Rw2Config::default().with_ingest(
+        IngestConfig::default()
+            .with_replica_labels(["replica"])
+            .unwrap(),
+    );
+    let ingester = Ingester::open(config).unwrap();
+    for (tenant_id, file, encoding) in [
+        ("snappy", "basic.snappy.bin", "snappy"),
+        ("zstd", "basic.zstd.bin", "zstd"),
+    ] {
+        let body = std::fs::read(fixtures.join(file)).unwrap();
+        let written = ingester
+            .push_rw2(tenant_id, RW2_CONTENT_TYPE, [encoding], &body)
+            .unwrap();
+        assert_eq!(written.written_samples, expected.written_samples, "{file}");
+    }
+    let report = ingester.cut_parts().await.unwrap();
+    assert_eq!(report.parts, 2);
+    assert_eq!(report.samples, 2 * want.len() as u64);
+
+    let parts = ingester.list_parts().unwrap();
+    for part in &parts {
+        let mut got = Samples::new();
+        for row in read_rows(part).await {
+            for (ts, bits) in row.samples {
+                let key = (row.name.clone(), row.labels.clone(), ts);
+                assert!(got.insert(key, bits).is_none(), "{} repeats {ts}", row.name);
+            }
+        }
+        assert_eq!(got, want, "{}", part.tenant_id);
+    }
+    let tenants: Vec<_> = parts.iter().map(|p| p.tenant_id.as_str()).collect();
+    assert_eq!(tenants, ["snappy", "zstd"]);
 }
 
 #[tokio::test]
@@ -226,7 +299,7 @@ async fn rejects_writes_while_local_parts_are_full() {
         matches!(err, Error::LocalPartsFull { limit: 1, .. }),
         "{err}"
     );
-    assert_eq!(err.http_status_code(), 429);
+    assert_eq!(err.http_status_code(), 503);
 
     // Removing parts, as the uploader will once they are on object storage, makes room again.
     for part in ingester.list_parts().unwrap() {

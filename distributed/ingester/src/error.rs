@@ -103,6 +103,11 @@ pub enum Error {
     /// corrupted sequence high-water mark.
     #[error("unexpected file in the data directory: {0}")]
     UnexpectedFile(PathBuf),
+    /// [`Ingester::remove_part`](crate::Ingester::remove_part) was given a part that is not a
+    /// listed part of this ingester, such as one of another ingester or one whose path was
+    /// changed.
+    #[error("not a local part of this ingester: {0}")]
+    UnknownPart(PathBuf),
     /// Decoding a Remote Write request failed.
     #[error(transparent)]
     Ingest(#[from] IngestError),
@@ -126,24 +131,30 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     /// Maps the error to the HTTP status code of a Remote Write response.
     ///
-    /// Remote Write senders retry 5xx and 429 responses and drop the request on other 4xx
-    /// responses. Running out of memory or local disk is temporary, so it returns 429. Cuts that
-    /// fell behind return 503, so that the sender or a distributor writes elsewhere.
+    /// Remote Write 2.0 senders must retry 5xx responses and may retry 429, and drop the request
+    /// on other 4xx responses, except that a 415 may be retried with another protocol. Prometheus
+    /// retries 429 only with `retry_on_http_429`, which is off by default.
     ///
-    /// A tenant's series limit returns 400: retrying cannot help until series go
-    /// idle, and would stall the sender's whole queue.
+    /// So limits of the whole ingester return 503: full memory of all tenants, full local parts,
+    /// cuts that fell behind, and shutdown. They pass once cuts or uploads catch up, and the
+    /// sender, or a router, can write elsewhere meanwhile. Limits of one tenant return 429: its
+    /// sample memory, its share of memory, and the number of tenants. Senders that do not retry
+    /// 429 drop those writes, as they do for the rate limits of other Remote Write receivers.
+    ///
+    /// A tenant's series limit returns 400: retrying cannot help until series go idle, and would
+    /// stall the sender's whole queue.
     #[must_use]
     pub fn http_status_code(&self) -> u16 {
         use prometheus_storage::Error as S;
         match self {
             Self::InvalidTenant { .. } => 400,
-            Self::FlushBehind { .. } | Self::Closed => 503,
+            Self::FlushBehind { .. } | Self::Closed | Self::LocalPartsFull { .. } => 503,
             Self::TenantOverShare { .. } => 429,
             Self::SeriesLimit { .. } => 400,
             Self::Ingest(e) => e.http_status_code(),
-            Self::LocalPartsFull { .. } => 429,
             Self::Storage(e) => match e {
-                S::SamplesFull | S::TotalFull | S::TooManyTenants => 429,
+                S::TotalFull => 503,
+                S::SamplesFull | S::TooManyTenants => 429,
                 // One request has more samples than a table can hold, or a label set larger than
                 // 4 GiB, so retrying cannot help. Running out of series references needs about
                 // 4 billion series, which no tenant's series memory holds.
@@ -188,7 +199,7 @@ mod tests {
                 Error::Ingest(IngestError::UnsupportedContentType("x".into())),
                 415,
             ),
-            (Error::LocalPartsFull { used: 2, limit: 1 }, 429),
+            (Error::LocalPartsFull { used: 2, limit: 1 }, 503),
             (Error::Closed, 503),
             (Error::Storage(S::SamplesFull), 429),
             (Error::Storage(S::SeriesFull), 400),
@@ -217,7 +228,7 @@ mod tests {
                 },
                 400,
             ),
-            (Error::Storage(S::TotalFull), 429),
+            (Error::Storage(S::TotalFull), 503),
             (Error::Storage(S::TooManyTenants), 429),
             (Error::Storage(S::AppenderFull), 413),
             (Error::Storage(S::LimitExceeded("label set size")), 413),
