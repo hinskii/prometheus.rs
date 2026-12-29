@@ -19,7 +19,7 @@ use std::time::Duration;
 use futures_util::future::try_join_all;
 use prometheus_ingest::TENANT_HEADER as ROUTER_TENANT_HEADER;
 use prometheus_vortex::TEMP_FILE_PREFIX;
-use testcontainers::core::{ExecCommand, IntoContainerPort, NetworkAttachment, WaitFor};
+use testcontainers::core::{ExecCommand, IntoContainerPort, NetworkAttachment};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::sync::{Mutex, MutexGuard};
@@ -49,6 +49,8 @@ const STOP_TIMEOUT_SECS: i32 = 30;
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long [`Cluster::wait_for_samples`] waits for parts to be cut.
 const SAMPLES_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long Docker may take to record the exit code of a command whose output has ended.
+const EXEC_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Clusters of one process run one at a time: they would only compete for the CPUs of the
 /// Docker host, and every test runtime gets a Docker client of its own this way.
@@ -229,22 +231,22 @@ impl Cluster {
 }
 
 /// Starts a container of `image` running `args` on `network` as `alias`, and waits until it
-/// logs `ready_message` and answers `/-/ready` with 200.
+/// answers `/-/ready` with 200.
+///
+/// Both roles bind their HTTP and Flight listeners before they report ready, so `/-/ready` is
+/// enough, whatever flags the test passes.
 async fn start_role(
     image: GenericImage,
     network: &str,
     alias: &str,
-    ready_message: &str,
     args: Vec<String>,
     http: &reqwest::Client,
 ) -> Result<(ContainerAsync<GenericImage>, String)> {
     let container = image
         .with_exposed_port(HTTP_PORT.tcp())
         .with_exposed_port(FLIGHT_PORT.tcp())
-        .with_wait_for(WaitFor::message_on_stderr(ready_message))
         .with_cmd(args)
         .with_network(NetworkAttachment::new(network).with_alias(alias))
-        .with_startup_timeout(READY_TIMEOUT)
         .start()
         .await?;
     let http_url = wait_ready(&container, alias, http).await?;
@@ -252,6 +254,8 @@ async fn start_role(
 }
 
 /// Waits until `container` answers `/-/ready` with 200, and returns its HTTP base URL.
+///
+/// On a timeout, the error carries the last response or request error and the container's log.
 async fn wait_ready(
     container: &ContainerAsync<GenericImage>,
     alias: &str,
@@ -259,11 +263,24 @@ async fn wait_ready(
 ) -> Result<String> {
     let http_url = host_url(container, HTTP_PORT).await?;
     let ready = format!("{http_url}/-/ready");
-    eventually(&format!("{alias} to be ready"), READY_TIMEOUT, || async {
-        let status = http.get(&ready).send().await?.status();
-        Ok(status.is_success().then_some(()))
+    let result = eventually(&format!("{alias} to be ready"), READY_TIMEOUT, || async {
+        let response = http.get(&ready).send().await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(Some(()));
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(format!("GET {ready}: {status}: {}", body.trim()).into())
     })
-    .await?;
+    .await;
+    if let Err(err) = result {
+        let stderr = container.stderr_to_vec().await.unwrap_or_default();
+        return Err(format!(
+            "{err}\n--- {alias} stderr ---\n{}",
+            String::from_utf8_lossy(&stderr)
+        )
+        .into());
+    }
     Ok(http_url)
 }
 
@@ -304,15 +321,7 @@ impl Ingester {
             "--ingester.max-concurrent-cuts=1".to_owned(),
         ];
         args.extend(config.ingester_args.iter().cloned());
-        let (container, http_url) = start_role(
-            image,
-            network,
-            &alias,
-            "accepting Arrow Flight IngestAPI batches",
-            args,
-            &http,
-        )
-        .await?;
+        let (container, http_url) = start_role(image, network, &alias, args, &http).await?;
         Ok(Self {
             alias,
             container,
@@ -360,11 +369,13 @@ impl Ingester {
             .await?;
         let listing = String::from_utf8(find.stdout_to_vec().await?)?;
         let errors = String::from_utf8_lossy(&find.stderr_to_vec().await?).into_owned();
-        match find.exit_code().await? {
-            Some(0) => {}
-            code => {
-                return Err(format!("listing parts: find exited with {code:?}: {errors}").into());
-            }
+        // Docker can close the output streams a moment before it records the exit code.
+        let code = eventually("find to exit", EXEC_EXIT_TIMEOUT, || async {
+            find.exit_code().await.map_err(Error::from)
+        })
+        .await?;
+        if code != 0 {
+            return Err(format!("listing parts: find exited with {code}: {errors}").into());
         }
         let mut files = Vec::new();
         for path in listing.lines() {
@@ -437,15 +448,7 @@ impl Router {
             format!("--ingester.endpoints={endpoints}"),
         ];
         args.extend(extra_args.iter().cloned());
-        let (container, http_url) = start_role(
-            image,
-            network,
-            "router",
-            "router listening for OTAP Arrow Flight",
-            args,
-            &http,
-        )
-        .await?;
+        let (container, http_url) = start_role(image, network, "router", args, &http).await?;
         let flight_url = host_url(&container, FLIGHT_PORT).await?;
         Ok(Self {
             container,

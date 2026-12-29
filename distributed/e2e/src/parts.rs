@@ -42,6 +42,7 @@ struct Part {
     sample_bits: SampleBits,
 }
 
+// PLACEHOLDER(#24): reading parts out of the containers until queries go through `distributed/querier`.
 /// Parts that ingesters cut, held in memory and queried with PromQL.
 ///
 /// Ingesters do not serve queries, so this is how the harness reads back what was written: it
@@ -160,6 +161,17 @@ impl Parts {
         }
         for samples in out.values_mut() {
             samples.sort_unstable();
+        }
+        out
+    }
+
+    /// The number of parts each series has rows in, by `series_id`.
+    pub fn parts_per_series(&self) -> BTreeMap<u64, usize> {
+        let mut out = BTreeMap::new();
+        for part in &self.parts {
+            for series_id in part.sample_bits.keys() {
+                *out.entry(*series_id).or_default() += 1;
+            }
         }
         out
     }
@@ -294,6 +306,17 @@ fn file_meta(schema: &SchemaRef, batches: &[RecordBatch]) -> FileMeta {
         (meta.min_ts, meta.max_ts) = (0, 0);
     }
     meta
+}
+
+/// The samples of the rows of `batches`, `chunk_hot_variant_v1` batches such as parts or ingest
+/// output, by `series_id` and sorted like [`write::sample_bits`](crate::write::sample_bits).
+#[cfg(test)]
+pub(crate) fn sorted_sample_bits(batches: &[RecordBatch]) -> SampleBits {
+    let mut out = sample_bits(batches);
+    for samples in out.values_mut() {
+        samples.sort_unstable();
+    }
+    out
 }
 
 /// The samples of the rows of `batches` by `series_id`, in row order.

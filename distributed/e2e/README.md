@@ -21,8 +21,7 @@ container and queries them with `promql-engine`, the way a querier will read the
 mise run e2e
 ```
 
-The tests need a Docker daemon and are `#[ignore]`d, so `mise run test` skips them. testcontainers
-does not read Docker contexts: with a daemon that is not on `/var/run/docker.sock`, such as
+The tests need a Docker daemon and are `#[ignore]`d. testcontainers does not read Docker contexts: with a daemon that is not on `/var/run/docker.sock`, such as
 colima, set `DOCKER_HOST`, for example `DOCKER_HOST=unix://$HOME/.colima/default/docker.sock`.
 
 The first run builds the image from [`Dockerfile`](Dockerfile) with this checkout as build
@@ -30,12 +29,20 @@ context, which takes several minutes; [cargo-chef](https://github.com/LukeMathWa
 in a layer of their own, so later runs rebuild only the crates that changed. The image links with
 `lld`, so that it builds in a Docker VM with 2GiB of memory.
 
+The harness builds with the `docker` CLI, which honors `.dockerignore` and Docker contexts, and
+passes the `channel` of `rust-toolchain.toml` as the `RUST_VERSION` build argument. Docker hosts
+that need TLS (`https://` or `DOCKER_TLS_VERIFY`) are not supported.
+
 To run a prebuilt image instead, as the `e2e` CI job does:
 
 ```sh
-docker build -f distributed/e2e/Dockerfile -t prometheus-distributed-e2e:ci .
+docker build -f distributed/e2e/Dockerfile -t prometheus-distributed-e2e:ci \
+  --build-arg RUST_VERSION="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" .
 PROMETHEUS_E2E_IMAGE=prometheus-distributed-e2e:ci mise run e2e
 ```
+
+The workspace's `default-members` leave this crate out, so `mise run lint`, `doc`, and `test` skip
+it; `mise run e2e-check` lints, documents, and unit-tests it without Docker.
 
 ## Harness
 

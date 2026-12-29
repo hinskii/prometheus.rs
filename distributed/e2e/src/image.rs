@@ -15,8 +15,8 @@
 
 use std::path::{Path, PathBuf};
 
-use testcontainers::runners::AsyncBuilder;
-use testcontainers::{GenericBuildableImage, GenericImage};
+use testcontainers::GenericImage;
+use tokio::process::Command;
 use tokio::sync::OnceCell;
 
 use crate::Result;
@@ -27,25 +27,22 @@ pub const IMAGE_ENV: &str = "PROMETHEUS_E2E_IMAGE";
 
 const IMAGE_NAME: &str = "prometheus-distributed-e2e";
 const IMAGE_TAG: &str = "dev";
-
-/// Workspace files and directories the Dockerfile builds from, relative to the workspace root.
-///
-/// Every workspace member must be in the build context for Cargo to load the workspace.
-const BUILD_CONTEXT: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain.toml",
-    "crates",
-    "distributed",
-    "monolith",
-];
+/// How much of the end of a failed `docker build`'s output the error keeps.
+const BUILD_LOG_TAIL_LINES: usize = 100;
 
 /// Returns the image to run the roles from.
 ///
-/// The first call builds `distributed/e2e/Dockerfile` from this checkout, unless [`IMAGE_ENV`]
-/// names an image. Later calls in the same process return the same image without building it
-/// again. Docker's layer cache keeps a rebuild cheap when only a few crates changed.
+/// The first call builds `distributed/e2e/Dockerfile` from this checkout with `docker build`,
+/// unless [`IMAGE_ENV`] names an image. Later calls in the same process return the same image
+/// without building it again. Docker's layer cache keeps a rebuild cheap when only a few crates
+/// changed.
+///
+/// Fails if the Docker environment asks for TLS, which the harness does not support.
 pub async fn distributed_image() -> Result<GenericImage> {
+    check_docker_env(
+        std::env::var("DOCKER_HOST").ok().as_deref(),
+        std::env::var("DOCKER_TLS_VERIFY").ok().as_deref(),
+    )?;
     static IMAGE: OnceCell<GenericImage> = OnceCell::const_new();
     let image = IMAGE
         .get_or_try_init(|| async {
@@ -61,14 +58,60 @@ pub async fn distributed_image() -> Result<GenericImage> {
     Ok(image.clone())
 }
 
+/// testcontainers is built without TLS, so it would talk plain HTTP to a host that asks for TLS.
+fn check_docker_env(docker_host: Option<&str>, tls_verify: Option<&str>) -> Result<()> {
+    if docker_host.is_some_and(|host| host.starts_with("https://")) {
+        return Err("DOCKER_HOST is https://, but the e2e harness does not support TLS".into());
+    }
+    // The Docker CLI turns TLS on for any non-empty value.
+    if tls_verify.is_some_and(|v| !v.is_empty()) {
+        return Err("DOCKER_TLS_VERIFY is set, but the e2e harness does not support TLS".into());
+    }
+    Ok(())
+}
+
+/// Builds the image with the `docker` CLI, which reads `.dockerignore` and Docker contexts and
+/// streams only what is left of the workspace to the daemon.
 async fn build() -> Result<GenericImage> {
     let root = workspace_root();
-    let image = BUILD_CONTEXT.iter().fold(
-        GenericBuildableImage::new(IMAGE_NAME, IMAGE_TAG)
-            .with_dockerfile(root.join("distributed/e2e/Dockerfile")),
-        |image, path| image.with_file(root.join(path), *path),
-    );
-    Ok(image.build_image().await?)
+    let toolchain = std::fs::read_to_string(root.join("rust-toolchain.toml"))?;
+    let rust_version = toolchain_channel(&toolchain)?;
+    let output = Command::new("docker")
+        .arg("build")
+        .arg("--file")
+        .arg(root.join("distributed/e2e/Dockerfile"))
+        .arg("--build-arg")
+        .arg(format!("RUST_VERSION={rust_version}"))
+        .arg("--tag")
+        .arg(format!("{IMAGE_NAME}:{IMAGE_TAG}"))
+        .arg(&root)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|err| format!("running docker build: {err}"))?;
+    if !output.status.success() {
+        let log = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = lines[lines.len().saturating_sub(BUILD_LOG_TAIL_LINES)..].join("\n");
+        return Err(format!("docker build failed with {}:\n{tail}", output.status).into());
+    }
+    Ok(GenericImage::new(IMAGE_NAME, IMAGE_TAG))
+}
+
+/// The `channel` of `rust-toolchain.toml`, the Rust version the image builds with.
+fn toolchain_channel(toolchain: &str) -> Result<&str> {
+    toolchain
+        .lines()
+        .find_map(|line| {
+            let value = line.trim().strip_prefix("channel")?.trim_start();
+            value
+                .strip_prefix('=')?
+                .trim()
+                .strip_prefix('"')?
+                .strip_suffix('"')
+        })
+        .filter(|channel| !channel.is_empty())
+        .ok_or_else(|| "rust-toolchain.toml has no `channel`".into())
 }
 
 fn workspace_root() -> PathBuf {
@@ -113,11 +156,24 @@ mod tests {
     }
 
     #[test]
-    fn build_context_exists() {
+    fn reads_the_toolchain_channel() {
+        let toolchain = "[toolchain]\nchannel = \"1.2.3\"\nprofile = \"minimal\"\n";
+        assert_eq!(toolchain_channel(toolchain).unwrap(), "1.2.3");
+        assert!(toolchain_channel("[toolchain]\nprofile = \"minimal\"\n").is_err());
+        assert!(toolchain_channel("channel = \"\"").is_err());
+
         let root = workspace_root();
-        for path in BUILD_CONTEXT {
-            assert!(root.join(path).exists(), "{path} is missing");
-        }
+        let toolchain = std::fs::read_to_string(root.join("rust-toolchain.toml")).unwrap();
+        assert!(toolchain_channel(&toolchain).is_ok());
         assert!(root.join("distributed/e2e/Dockerfile").is_file());
+    }
+
+    #[test]
+    fn rejects_docker_tls() {
+        assert!(check_docker_env(None, None).is_ok());
+        assert!(check_docker_env(Some("unix:///var/run/docker.sock"), Some("")).is_ok());
+        assert!(check_docker_env(Some("tcp://docker:2375"), None).is_ok());
+        assert!(check_docker_env(Some("https://docker:2376"), None).is_err());
+        assert!(check_docker_env(Some("tcp://docker:2376"), Some("1")).is_err());
     }
 }

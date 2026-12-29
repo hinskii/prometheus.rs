@@ -12,6 +12,20 @@ members = [
     "distributed/router",
     "monolith",
 ]
+# Every member but the e2e harness, which turns on `prometheus-vortex/promql` and links
+# DataFusion and testcontainers into its tests. The `e2e-check` and `e2e` tasks, and the `e2e`
+# CI job, build it with `-p prometheus-e2e`.
+default-members = [
+    "crates/ingest",
+    "crates/schema",
+    "crates/storage",
+    "crates/vortex",
+    "distributed/catalog",
+    "distributed/cli",
+    "distributed/ingester",
+    "distributed/router",
+    "monolith",
+]
 
 [workspace.package]
 version = "0.1.0"

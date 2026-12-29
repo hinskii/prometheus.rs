@@ -138,7 +138,10 @@ fn batch<const N: usize>(columns: [(Field, ArrayRef); N]) -> Result<RecordBatch>
 }
 
 /// Sends `batch` with Arrow Flight `do_put` to `endpoint`, as `tenant` if given, and returns
-/// the samples the first acknowledgement says were written.
+/// the samples the acknowledgement says were written.
+///
+/// The whole call, including reading the acknowledgement, fails after 30s, and so does a stream
+/// that sends more than one acknowledgement or ends with an error after it.
 pub async fn send(endpoint: &str, tenant: Option<&str>, batch: &OtapMetricBatch) -> Result<u64> {
     let channel = Endpoint::from_shared(endpoint.to_owned())?
         .connect_timeout(REQUEST_TIMEOUT)
@@ -153,33 +156,53 @@ pub async fn send(endpoint: &str, tenant: Option<&str>, batch: &OtapMetricBatch)
             .metadata_mut()
             .insert(TENANT_HEADER, MetadataValue::try_from(tenant)?);
     }
-    let mut acks = client.do_put(request).await?.into_inner();
-    let ack = acks
-        .message()
-        .await?
-        .ok_or("do_put ended without an acknowledgement")?;
-    let written: [u8; 8] = ack.app_metadata.as_ref().try_into()?;
-    Ok(u64::from_le_bytes(written))
+    // Sent as `grpc-timeout`, so that the router can give up too.
+    request.set_timeout(REQUEST_TIMEOUT);
+    // Tonic's timeouts only bound waiting for the response headers, and the router sends those
+    // before it reads the batch, so a stalled router would hang reading the acknowledgement.
+    tokio::time::timeout(REQUEST_TIMEOUT, async move {
+        let mut acks = client.do_put(request).await?.into_inner();
+        let ack = acks
+            .message()
+            .await?
+            .ok_or("do_put ended without an acknowledgement")?;
+        if let Some(extra) = acks.message().await? {
+            return Err(format!("do_put sent a second acknowledgement: {extra:?}").into());
+        }
+        let written: [u8; 8] = ack.app_metadata.as_ref().try_into()?;
+        Ok(u64::from_le_bytes(written))
+    })
+    .await
+    .map_err(|_| format!("do_put to {endpoint} timed out after {REQUEST_TIMEOUT:?}"))?
 }
 
 #[cfg(test)]
 mod tests {
     use prometheus_ingest::{OtapConfig, OtapNormalizer};
+    use prometheus_schema::STALE_NAN;
 
     use super::*;
+    use crate::parts::sorted_sample_bits;
+    use crate::write;
 
     #[test]
     fn gauges_normalize_to_the_series_they_came_from() {
         let series = [
             Series::new("temperature", [("room", "a")]).samples([(1_000, 20.5), (2_000, 21.0)]),
             Series::new("temperature", [("room", "b")]).sample(1_000, 19.0),
-            Series::new("humidity", [("room", "a")]).sample(1_000, 40.0),
+            Series::new("humidity", [("room", "a")]).samples([(-5_000, -0.0), (1_000, STALE_NAN)]),
         ];
         let batch = gauges(&series).unwrap();
-        let normalized = OtapNormalizer::new(OtapConfig::default())
+        let (normalized, _) = OtapNormalizer::new(OtapConfig::default())
             .normalize(&batch)
             .unwrap();
-        assert_eq!(normalized.0.meta.sample_count, 4);
-        assert_eq!(normalized.0.batch.num_rows(), 3);
+        assert_eq!(normalized.meta.sample_count, 5);
+        assert_eq!(normalized.batch.num_rows(), 3);
+        assert_eq!(normalized.meta.metric_names, ["humidity", "temperature"]);
+        // Labels are in the `series_id`, and timestamps and value bits in the samples.
+        assert_eq!(
+            sorted_sample_bits(&[normalized.batch]),
+            write::sample_bits(&series)
+        );
     }
 }

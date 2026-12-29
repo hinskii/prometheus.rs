@@ -21,15 +21,6 @@ jobs:
     name: Rust (fmt, clippy, test, deps)
     runs-on: ubuntu-latest
     steps:
-      # The test binaries of every crate, built for both feature sets, outgrow the ~14GB that
-      # ubuntu-latest leaves free; `distributed/e2e` alone adds a few that link DataFusion,
-      # Vortex, and testcontainers. Remove preinstalled SDKs this job never uses.
-      - name: Free disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -96,10 +87,14 @@ jobs:
         with:
           toolchain: "1.95.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The e2e harness is checked on its own, so that its `prometheus-vortex/promql` feature
+      # does not leak into the no-default-features check of the other crates.
       - name: Check MSRV (all features)
-        run: cargo check --workspace --all-targets --all-features
+        run: cargo check --workspace --exclude prometheus-e2e --all-targets --all-features
       - name: Check MSRV (no default features)
-        run: cargo check --workspace --all-targets --no-default-features
+        run: cargo check --workspace --exclude prometheus-e2e --all-targets --no-default-features
+      - name: Check MSRV (e2e harness)
+        run: cargo check -p prometheus-e2e --all-targets
 
   e2e:
     name: End-to-end (Docker)
@@ -126,19 +121,30 @@ jobs:
           github-cache-mode: objects
           isolate-objects-cache: "true"
 
+      # `default-members` leaves the harness out of the `rust` job.
+      - name: Lint, document, and unit-test the harness
+        run: mise run e2e-check
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Read the Rust version
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
       # Building the image here, instead of from the tests, keeps its layers in the GitHub
-      # Actions cache, so that a run rebuilds only the crates that changed.
+      # Actions cache, so that a run rebuilds only the crates that changed. Only `main` writes
+      # the cache, so that pull requests do not evict the `mbx` cache from the repository's
+      # 10GiB, and a cache error never fails a build that succeeded.
       - name: Build prometheus-distributed image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: distributed/e2e/Dockerfile
+          build-args: RUST_VERSION=${{ steps.toolchain.outputs.channel }}
           tags: ${{ env.PROMETHEUS_E2E_IMAGE }}
           load: true
           cache-from: type=gha,scope=e2e-image
-          cache-to: type=gha,scope=e2e-image,mode=max
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,scope=e2e-image,mode=max,ignore-error=true' || '' }}
 
       - name: Run end-to-end tests
         run: mise run e2e

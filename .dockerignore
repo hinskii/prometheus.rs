@@ -1,4 +1,13 @@
-# Docker build context for distributed/e2e/Dockerfile: the workspace without build output.
+# Docker build context for distributed/e2e/Dockerfile: the workspace without build output, and
+# without files the image does not build from, so that editing them does not invalidate `COPY . .`.
 .git
 target
 **/target
+.github
+scripts
+testdata
+distributed/e2e/tests
+# The Dockerfile takes the compiler version as the `RUST_VERSION` build argument instead.
+rust-toolchain.toml
+mise.toml
+mise.lock

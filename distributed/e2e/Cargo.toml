@@ -23,7 +23,7 @@ reqwest = { version = "0.12", default-features = false }
 ruzstd.workspace = true
 snap.workspace = true
 testcontainers = { version = "0.29.2", default-features = false }
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["process", "sync", "time"] }
 tonic.workspace = true
 
 [dev-dependencies]

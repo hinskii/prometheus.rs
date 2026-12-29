@@ -344,15 +344,20 @@ impl WriteResponse {
 #[cfg(test)]
 mod tests {
     use prometheus_ingest::{Rw2Config, Rw2Decoder};
+    use prometheus_schema::STALE_NAN;
 
     use super::*;
+    use crate::parts::sorted_sample_bits;
 
     #[test]
     fn encoded_requests_decode_with_every_encoding() {
         let request = WriteRequest::new([
             Series::new("up", [("job", "api"), ("instance", "a:9090")]).sample(1_000, 1.0),
-            Series::new("up", [("job", "api"), ("instance", "b:9090")])
-                .samples([(1_000, 0.0), (2_000, 1.0)]),
+            Series::new("up", [("job", "api"), ("instance", "b:9090")]).samples([
+                (-5_000, -0.0),
+                (1_000, STALE_NAN),
+                (2_000, 1.0),
+            ]),
         ]);
         for encoding in [Encoding::Snappy, Encoding::Zstd] {
             let body = encoding.compress(&request.encode()).unwrap();
@@ -361,7 +366,14 @@ mod tests {
                 .decode_http(RW2_CONTENT_TYPE, [encoding.header_value()], &body)
                 .unwrap();
             assert_eq!(batch.batch.num_rows(), 2, "{encoding:?}");
-            assert_eq!(batch.meta.sample_count, 3, "{encoding:?}");
+            assert_eq!(batch.meta.sample_count, 4, "{encoding:?}");
+            assert_eq!(batch.meta.metric_names, ["up"], "{encoding:?}");
+            // Labels are in the `series_id`, and timestamps and value bits in the samples.
+            assert_eq!(
+                sorted_sample_bits(&[batch.batch]),
+                sample_bits(request.series()),
+                "{encoding:?}"
+            );
         }
     }
 }

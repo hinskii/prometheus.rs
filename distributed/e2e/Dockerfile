@@ -6,15 +6,16 @@
 # Cargo registry and git checkouts live in BuildKit cache mounts, so that a change to
 # `Cargo.lock` downloads only what changed.
 
-ARG RUST_VERSION=1.100.1
+# `rust-toolchain.toml` pins the compiler. The harness and CI pass its `channel` here, and
+# `.dockerignore` leaves the file out so that rustup does not download the clippy and rustfmt it
+# asks for, which the build does not need:
+#
+#   --build-arg RUST_VERSION="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+ARG RUST_VERSION
 
 FROM rust:${RUST_VERSION}-slim-bookworm AS chef
-# `rust-toolchain.toml` asks for clippy and rustfmt, which the image does not have and the build
-# does not need; pinning the image's toolchain keeps rustup from downloading them.
-ARG RUST_VERSION
 # GNU ld needs more memory to link the binary than a small Docker VM has; lld needs a fraction.
-ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} \
-    CARGO_TERM_COLOR=never \
+ENV CARGO_TERM_COLOR=never \
     CARGO_PROFILE_DEV_DEBUG=0 \
     RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 RUN apt-get update \

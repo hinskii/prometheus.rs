@@ -32,7 +32,9 @@ mise run test-no-default
 mise run check-deps
 ```
 
-`mise run ci` runs all of them in CI order.
+`mise run ci` runs all of them in CI order. They leave out `distributed/e2e`, which the
+workspace's `default-members` exclude: after changing it, also run `mise run e2e-check`, and
+`mise run e2e` if Docker is available.
 
 Do not use Rust language or std features newer than `rust-version` in `Cargo.toml`. The pinned
 toolchain is far newer than the MSRV, so a feature that compiles locally can still break the

@@ -19,8 +19,9 @@ RUSTUP_AUTO_INSTALL = "0"
 # Explicit mbx invocations avoid duplicating the Rust version from rust-toolchain.toml.
 mr-boxington = "1.31.0"
 
-# These tasks leave out --workspace: this virtual workspace defaults to all
-# members, and --workspace would override a -p passed on the command line.
+# These tasks leave out --workspace: they run on the workspace's
+# `default-members`, every member but `distributed/e2e`, and --workspace would
+# override a -p passed on the command line. `e2e-check` covers `distributed/e2e`.
 [tasks.build]
 description = "Build the workspace with all features; extra arguments go to cargo"
 run = "mbx build --locked --all-features"
@@ -36,6 +37,16 @@ run = "mbx test --locked --no-default-features"
 # The end-to-end tests are `#[ignore]`d so that `test` runs without Docker. The first run builds
 # the `prometheus-distributed` image, which takes several minutes; extra arguments go to the test
 # binary, such as a test name to filter by.
+# Lint, rustdoc, and the unit tests of the e2e harness, which `default-members` leaves out of the
+# tasks above. None of them needs Docker.
+[tasks.e2e-check]
+description = "Lint, document, and unit-test distributed/e2e without Docker"
+run = [
+    "mise run lint -p prometheus-e2e",
+    "mise run doc -p prometheus-e2e",
+    "mbx test --locked -p prometheus-e2e --lib",
+]
+
 [tasks.e2e]
 description = "Run the end-to-end tests of distributed/e2e against Docker"
 run = "mbx test --locked -p prometheus-e2e --test '*' -- --ignored"
