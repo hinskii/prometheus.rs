@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use prometheus_ingest::{
-    Compression, DecodeLimits, Rw2Config, decoded_len_hint, zstd_content_len_hint,
+    Compression, DecodeLimit, DecodeLimits, IngestError, Rw2Config, decoded_len_hint,
+    zstd_content_len_hint,
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -293,7 +294,7 @@ impl DecodeReservation {
     /// half of what is left after the decompressed bytes. Only a request whose body and declared
     /// decompressed size do not fit the share fails at once, with 413, and so does one whose
     /// declared size is over [`Rw2Config::max_decoded_bytes`]. A request whose labels outgrow
-    /// what fits fails with 413 from the decoder.
+    /// what fits fails with 413 once [`widen`](Self::widen) cannot grow them, see [`exhausted`].
     ///
     /// A request reserves up front at most half of `room`, or its declared decompressed size and
     /// the least labels if those are more, so that it leaves room for the tenant's other requests
@@ -328,7 +329,6 @@ impl DecodeReservation {
             .max(MIN_LABEL_BYTES)
             .min(max.max_expanded_label_bytes)
             .min(speculative - batch);
-        let labels = apart(labels, decoded_limit);
         Self::new(DecodeLimits::new(decoded_limit, labels), decoded, batch, 1)
     }
 
@@ -342,7 +342,6 @@ impl DecodeReservation {
         let floor = match zstd_content_len_hint(body, config.max_zstd_window_bytes()) {
             // The decoder rejects a size over its limit before it allocates.
             Some(content) if content > max.max_decoded_bytes => {
-                let labels = apart(labels, max.max_decoded_bytes);
                 return Self::new(DecodeLimits::new(max.max_decoded_bytes, labels), 0, 0, 1);
             }
             Some(content) => content,
@@ -352,7 +351,6 @@ impl DecodeReservation {
             .max(floor)
             .min(max.max_decoded_bytes)
             .min(room / 2 / (1 + BATCH_BYTES_PER_DECODED_BYTE));
-        let decoded = apart(decoded, labels);
         Self::new(
             DecodeLimits::new(decoded, labels),
             decoded,
@@ -381,7 +379,7 @@ impl DecodeReservation {
     /// labels down to the least, because decoding did not reach them, and growing either may cut
     /// down the batch. Returns `None` if it cannot grow, so that the request fails with `error`.
     pub(crate) fn widen(&self, config: &Rw2Config, error: &Error, room: usize) -> Option<Self> {
-        let Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit }) = error else {
+        let Error::Ingest(IngestError::DecodeLimitExceeded { kind, .. }) = error else {
             return None;
         };
         if self.decodes >= MAX_DECODES {
@@ -392,8 +390,7 @@ impl DecodeReservation {
         let mut decoded = self.decoded;
         let batch;
         let grow = |current: usize, max: usize| current.saturating_mul(WIDEN_FACTOR).min(max);
-        // The two limits are never equal, see `apart`, so `limit` names the one that was hit.
-        if *limit == limits.max_decoded_bytes && limits.max_decoded_bytes < max.max_decoded_bytes {
+        if *kind == DecodeLimit::DecodedBytes && limits.max_decoded_bytes < max.max_decoded_bytes {
             // Decoding stopped while decompressing, before it expanded any labels, so the labels
             // reserved so far are a guess: give decompressed bytes all the room down to the least
             // labels, then the batch, and keep the labels that are left.
@@ -407,7 +404,6 @@ impl DecodeReservation {
             let labels = limits
                 .max_expanded_label_bytes
                 .min(room.saturating_sub(grown.saturating_add(grown_batch)));
-            let grown = apart(grown, labels);
             if grown <= limits.max_decoded_bytes {
                 return None;
             }
@@ -415,20 +411,17 @@ impl DecodeReservation {
             batch = grown_batch;
             limits.max_decoded_bytes = grown;
             limits.max_expanded_label_bytes = labels;
-        } else if *limit == limits.max_expanded_label_bytes
+        } else if *kind == DecodeLimit::ExpandedLabelBytes
             && limits.max_expanded_label_bytes < max.max_expanded_label_bytes
         {
             // Labels are a limit the decoder enforces, so they may take the room of the batch.
             let fits = room.saturating_sub(decoded);
-            let labels = apart(
-                // Grow from at least one byte, so that a limit of zero grows too.
-                grow(
-                    limits.max_expanded_label_bytes.max(1),
-                    max.max_expanded_label_bytes,
-                )
-                .min(fits),
-                limits.max_decoded_bytes,
-            );
+            // Grow from at least one byte, so that a limit of zero grows too.
+            let labels = grow(
+                limits.max_expanded_label_bytes.max(1),
+                max.max_expanded_label_bytes,
+            )
+            .min(fits);
             if labels <= limits.max_expanded_label_bytes {
                 return None;
             }
@@ -449,20 +442,28 @@ fn least_labels(max: &DecodeLimits, room: usize) -> usize {
         .min(room / 2)
 }
 
-/// Returns `limit`, or one byte less if it equals `other`. The decoder fails with the same
-/// [`PayloadTooLarge`](prometheus_ingest::IngestError::PayloadTooLarge) for both of its limits,
-/// so keeping them apart tells [`DecodeReservation::widen`] which one to grow.
-fn apart(limit: usize, other: usize) -> usize {
-    if limit == other {
-        limit.saturating_sub(1)
-    } else {
-        limit
+/// Returns the error that a request fails with once [`DecodeReservation::widen`] cannot grow its
+/// reservation. The decoder reports a limit tighter than the config as
+/// [`DecodeLimitExceeded`](IngestError::DecodeLimitExceeded), a retryable 429, but `widen` grew it
+/// as far as the tenant's share and [`MAX_DECODES`] allow, so retrying cannot help: return the
+/// [`PayloadTooLarge`](IngestError::PayloadTooLarge) with the limit it reached, 413.
+pub(crate) fn exhausted(error: Error) -> Error {
+    match error {
+        Error::Ingest(IngestError::DecodeLimitExceeded { limit, .. }) => {
+            IngestError::PayloadTooLarge { limit }.into()
+        }
+        error => error,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The error of the decoder hitting `kind` of a reservation at `limit`, below the config.
+    fn hit(kind: DecodeLimit, limit: usize) -> Error {
+        Error::Ingest(IngestError::DecodeLimitExceeded { kind, limit })
+    }
 
     fn budget(capacity: usize, tenant_limit: usize) -> Arc<RequestBudget> {
         let mut config = IngesterConfig::new("data");
@@ -687,10 +688,10 @@ mod tests {
         let max = config.decode_limits();
         let room = usize::MAX;
         let zstd = DecodeReservation::estimate(&config, Compression::Zstd, &[0; 1000], usize::MAX);
-        let too_large =
-            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
 
-        let wide = zstd.widen(&config, &too_large(16_000), room).unwrap();
+        let wide = zstd
+            .widen(&config, &hit(DecodeLimit::DecodedBytes, 16_000), room)
+            .unwrap();
         assert_eq!(wide.limits.max_decoded_bytes, 64_000);
         assert_eq!(
             wide.limits.max_expanded_label_bytes,
@@ -699,7 +700,11 @@ mod tests {
         assert_eq!(wide.bytes, 5 * 64_000 + MIN_LABEL_BYTES);
 
         let wider = wide
-            .widen(&config, &too_large(MIN_LABEL_BYTES), room)
+            .widen(
+                &config,
+                &hit(DecodeLimit::ExpandedLabelBytes, MIN_LABEL_BYTES),
+                room,
+            )
             .unwrap();
         assert_eq!(wider.limits.max_expanded_label_bytes, 4 * MIN_LABEL_BYTES);
         assert_eq!(wider.limits.max_decoded_bytes, 64_000);
@@ -709,7 +714,10 @@ mod tests {
         let mut at_max = wider;
         while let Some(next) = at_max.widen(
             &config,
-            &too_large(at_max.limits.max_expanded_label_bytes),
+            &hit(
+                DecodeLimit::ExpandedLabelBytes,
+                at_max.limits.max_expanded_label_bytes,
+            ),
             room,
         ) {
             at_max = next;
@@ -721,7 +729,7 @@ mod tests {
         let capped = wide
             .widen(
                 &config,
-                &too_large(MIN_LABEL_BYTES),
+                &hit(DecodeLimit::ExpandedLabelBytes, MIN_LABEL_BYTES),
                 5 * 64_000 + 2 * MIN_LABEL_BYTES,
             )
             .unwrap();
@@ -735,7 +743,10 @@ mod tests {
             capped
                 .widen(
                     &config,
-                    &too_large(capped.limits.max_expanded_label_bytes),
+                    &hit(
+                        DecodeLimit::ExpandedLabelBytes,
+                        capped.limits.max_expanded_label_bytes
+                    ),
                     capped.bytes
                 )
                 .is_none()
@@ -779,8 +790,6 @@ mod tests {
     fn zstd_estimates_leave_room_to_widen_either_limit() {
         let config = Rw2Config::default();
         let max = config.decode_limits();
-        let too_large =
-            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
         // The share of one tenant with the default 1 GiB of memory.
         let share = 128 << 20;
 
@@ -794,9 +803,11 @@ mod tests {
 
             // Decompressing to more than estimated takes the room up to the least labels.
             let mut wide = estimate;
-            while let Some(next) =
-                wide.widen(&config, &too_large(wide.limits.max_decoded_bytes), room)
-            {
+            while let Some(next) = wide.widen(
+                &config,
+                &hit(DecodeLimit::DecodedBytes, wide.limits.max_decoded_bytes),
+                room,
+            ) {
                 assert!(next.bytes <= room, "{len}");
                 wide = next;
             }
@@ -813,7 +824,11 @@ mod tests {
 
             // Expanding to more labels than estimated grows the labels.
             let wider = estimate
-                .widen(&config, &too_large(MIN_LABEL_BYTES), room)
+                .widen(
+                    &config,
+                    &hit(DecodeLimit::ExpandedLabelBytes, MIN_LABEL_BYTES),
+                    room,
+                )
                 .unwrap_or_else(|| panic!("{len}: labels did not grow"));
             assert_eq!(wider.limits.max_expanded_label_bytes, 4 * MIN_LABEL_BYTES);
             assert!(wider.bytes <= room, "{len}");
@@ -822,14 +837,25 @@ mod tests {
         // Growing decompressed bytes gives back labels that decoding did not reach.
         let room = 64 << 20;
         let labels = DecodeReservation::estimate(&config, Compression::Zstd, &[0; 1000], room)
-            .widen(&config, &too_large(MIN_LABEL_BYTES), room)
+            .widen(
+                &config,
+                &hit(DecodeLimit::ExpandedLabelBytes, MIN_LABEL_BYTES),
+                room,
+            )
             .unwrap()
-            .widen(&config, &too_large(4 * MIN_LABEL_BYTES), room)
+            .widen(
+                &config,
+                &hit(DecodeLimit::ExpandedLabelBytes, 4 * MIN_LABEL_BYTES),
+                room,
+            )
             .unwrap();
         assert_eq!(labels.limits.max_expanded_label_bytes, 16 * MIN_LABEL_BYTES);
         let mut wide = labels;
-        while let Some(next) = wide.widen(&config, &too_large(wide.limits.max_decoded_bytes), room)
-        {
+        while let Some(next) = wide.widen(
+            &config,
+            &hit(DecodeLimit::DecodedBytes, wide.limits.max_decoded_bytes),
+            room,
+        ) {
             wide = next;
         }
         assert!(wide.bytes <= room);
@@ -840,8 +866,6 @@ mod tests {
     #[test]
     fn zstd_limits_grow_from_almost_no_room() {
         let config = Rw2Config::default();
-        let too_large =
-            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
         // Less room than the least labels still decodes small requests.
         let room = 512 << 10;
         let estimate = DecodeReservation::estimate(&config, Compression::Zstd, &[0; 1000], room);
@@ -852,37 +876,72 @@ mod tests {
         let room = 9;
         let estimate = DecodeReservation::estimate(&config, Compression::Zstd, &[0; 1000], room);
         assert_eq!(estimate.limits.max_decoded_bytes, 0);
-        let wide = estimate.widen(&config, &too_large(0), room).unwrap();
+        let wide = estimate
+            .widen(&config, &hit(DecodeLimit::DecodedBytes, 0), room)
+            .unwrap();
         assert!(wide.limits.max_decoded_bytes > 0);
         assert!(wide.bytes <= room);
     }
 
     #[test]
-    fn the_two_limits_stay_apart() {
+    fn the_limit_the_decoder_names_grows() {
         let config = Rw2Config::default();
         let room = usize::MAX;
-        let too_large =
-            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
         // Decompressed bytes start at 64 KiB and labels at `MIN_LABEL_BYTES`, so widening the
-        // former twice would make them equal.
+        // former twice makes them equal.
         let mut decode =
             DecodeReservation::estimate(&config, Compression::Zstd, &[0; 4 << 10], room);
         assert_eq!(decode.limits.max_expanded_label_bytes, MIN_LABEL_BYTES);
         for _ in 0..2 {
-            let hit = decode.limits.max_decoded_bytes;
-            decode = decode.widen(&config, &too_large(hit), room).unwrap();
-            assert_ne!(
-                decode.limits.max_decoded_bytes,
-                decode.limits.max_expanded_label_bytes
-            );
+            let limit = decode.limits.max_decoded_bytes;
+            decode = decode
+                .widen(&config, &hit(DecodeLimit::DecodedBytes, limit), room)
+                .unwrap();
         }
-        assert_eq!(decode.limits.max_decoded_bytes, MIN_LABEL_BYTES - 1);
+        assert_eq!(decode.limits.max_decoded_bytes, MIN_LABEL_BYTES);
         // A hit of the labels grows the labels, not the decompressed bytes.
         let wider = decode
-            .widen(&config, &too_large(MIN_LABEL_BYTES), room)
+            .widen(
+                &config,
+                &hit(DecodeLimit::ExpandedLabelBytes, MIN_LABEL_BYTES),
+                room,
+            )
             .unwrap();
         assert_eq!(wider.limits.max_expanded_label_bytes, 4 * MIN_LABEL_BYTES);
-        assert_eq!(wider.limits.max_decoded_bytes, MIN_LABEL_BYTES - 1);
+        assert_eq!(wider.limits.max_decoded_bytes, MIN_LABEL_BYTES);
+        // And a hit of the decompressed bytes grows those.
+        let wider = decode
+            .widen(
+                &config,
+                &hit(DecodeLimit::DecodedBytes, MIN_LABEL_BYTES),
+                room,
+            )
+            .unwrap();
+        assert_eq!(wider.limits.max_decoded_bytes, 4 * MIN_LABEL_BYTES);
+    }
+
+    #[test]
+    fn configured_limits_are_not_widened_and_exhausted_ones_return_413() {
+        let config = Rw2Config::default();
+        let zstd = DecodeReservation::estimate(&config, Compression::Zstd, &[0; 1000], usize::MAX);
+        // The decoder returns `PayloadTooLarge` only for a limit of the config, which no
+        // reservation can raise.
+        let configured = Error::Ingest(IngestError::PayloadTooLarge { limit: 16_000 });
+        assert!(zstd.widen(&config, &configured, usize::MAX).is_none());
+        assert_eq!(exhausted(configured).http_status_code(), 413);
+
+        let tightened = hit(DecodeLimit::ExpandedLabelBytes, MIN_LABEL_BYTES);
+        assert_eq!(tightened.http_status_code(), 429);
+        assert!(matches!(
+            exhausted(tightened),
+            Error::Ingest(IngestError::PayloadTooLarge {
+                limit: MIN_LABEL_BYTES
+            })
+        ));
+        assert!(matches!(
+            exhausted(Error::DecodersBusy),
+            Error::DecodersBusy
+        ));
     }
 
     #[test]
@@ -909,8 +968,6 @@ mod tests {
     #[test]
     fn snappy_estimates_leave_room_for_other_requests() {
         let config = Rw2Config::default();
-        let too_large =
-            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
         // The share of one tenant with the default 1 GiB of memory.
         let share = 128 << 20;
         // 8 MiB that do not compress, so the body is as large as what it declares.
@@ -936,7 +993,10 @@ mod tests {
         let wider = estimate
             .widen(
                 &config,
-                &too_large(estimate.limits.max_expanded_label_bytes),
+                &hit(
+                    DecodeLimit::ExpandedLabelBytes,
+                    estimate.limits.max_expanded_label_bytes,
+                ),
                 room,
             )
             .unwrap();
@@ -947,15 +1007,15 @@ mod tests {
     #[test]
     fn a_label_limit_of_zero_grows() {
         let config = Rw2Config::default();
-        let too_large =
-            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
         let raw = vec![7u8; 100 << 10];
         let snappy = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
         // One byte of room beyond the declared size leaves none for labels.
         let room = raw.len() + 1;
         let estimate = DecodeReservation::estimate(&config, Compression::Snappy, &snappy, room);
         assert_eq!(estimate.limits.max_expanded_label_bytes, 0);
-        let wide = estimate.widen(&config, &too_large(0), room).unwrap();
+        let wide = estimate
+            .widen(&config, &hit(DecodeLimit::ExpandedLabelBytes, 0), room)
+            .unwrap();
         assert_eq!(wide.limits.max_expanded_label_bytes, 1);
         assert!(wide.bytes <= room);
     }
@@ -1000,27 +1060,27 @@ mod tests {
         assert_eq!(estimate.bytes, MIN_LABEL_BYTES);
         let max = config.decode_limits().max_decoded_bytes;
         assert_eq!(estimate.limits.max_decoded_bytes, max);
-        let too_large =
-            Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit: max });
+        let too_large = Error::Ingest(IngestError::PayloadTooLarge { limit: max });
         assert!(estimate.widen(&config, &too_large, usize::MAX).is_none());
     }
 
     #[test]
     fn a_request_is_decoded_at_most_max_decodes_times() {
         let config = Rw2Config::default();
-        let too_large =
-            |limit| Error::Ingest(prometheus_ingest::IngestError::PayloadTooLarge { limit });
         let mut decode =
             DecodeReservation::estimate(&config, Compression::Zstd, &[0; 1000], usize::MAX);
         let mut decodes = 1;
         // Alternate the two limits, so that neither reaches the config before the cap.
         loop {
-            let hit = if decodes % 2 == 0 {
-                decode.limits.max_expanded_label_bytes
+            let error = if decodes % 2 == 0 {
+                hit(
+                    DecodeLimit::ExpandedLabelBytes,
+                    decode.limits.max_expanded_label_bytes,
+                )
             } else {
-                decode.limits.max_decoded_bytes
+                hit(DecodeLimit::DecodedBytes, decode.limits.max_decoded_bytes)
             };
-            let Some(next) = decode.widen(&config, &too_large(hit), usize::MAX) else {
+            let Some(next) = decode.widen(&config, &error, usize::MAX) else {
                 break;
             };
             decode = next;

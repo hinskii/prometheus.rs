@@ -89,7 +89,7 @@ pub struct IngesterConfig {
     ///
     /// A request that needs more than this on its own returns 413: one whose body, or whose body
     /// and declared decompressed size, do not fit. Its room for expanded labels shrinks to what is
-    /// left, and a request whose labels then outgrow that fails with 413 from the decoder.
+    /// left, and a request whose labels outgrow that even after widening fails with 413.
     ///
     /// Enforced by the server that reads request bodies, not by
     /// [`Ingester::push_rw2`](crate::Ingester::push_rw2).

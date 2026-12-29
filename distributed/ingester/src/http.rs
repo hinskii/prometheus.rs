@@ -33,7 +33,7 @@ use prometheus_ingest::{
     parse_content_encoding, parse_rw2_content_type,
 };
 
-use crate::admission::{DecodeReservation, Reservation};
+use crate::admission::{DecodeReservation, Reservation, exhausted};
 use crate::{Error, Ingester, validate_tenant_id};
 
 /// Response header of a failing `/-/ready` that says whether the ingester is shutting down, as in
@@ -352,7 +352,7 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
                     }
                     decode = wider;
                 }
-                None => return error_response(&e),
+                None => return error_response(&exhausted(e)),
             },
         }
     }
