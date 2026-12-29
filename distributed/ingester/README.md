@@ -11,7 +11,7 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
 ```
 
 - Remote Write 2.0 bodies are decoded straight into `chunk_hot_variant_v1` Arrow batches and
-  committed to one in-memory `MemTable` per tenant (`X-Prom-Tenant`, default `anonymous`).
+  committed to one in-memory `MemTable` per tenant (`X-Scope-OrgID`, default `anonymous`).
   Tenant IDs may only hold lowercase ASCII letters, digits, `-`, `_`, and `.`, and must not start
   with `.`, so that they map to distinct directories on case-insensitive filesystems too.
   Native histograms and exemplars are validated but not stored yet: they are counted as 0 written,
@@ -67,24 +67,27 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
      with `Accept`, an unsupported `Content-Encoding` 415 with `Accept-Encoding`, including values
      that are not visible ASCII. A missing `Content-Encoding` means snappy. Once both are accepted,
      every response carries the `X-Prometheus-Remote-Write-*-Written` headers, zero if nothing was
-     written. Then the other headers are checked: a repeated or malformed `X-Prom-Tenant` or a
-     malformed `Content-Length` returns 400, and a shutting-down ingester, full memory of all
-     tenants, or full local parts 503, all before the body is read.
-  2. The request reserves its body from the request memory as it arrives, in 64KiB steps, up to
-     its `Content-Length` and the 32MiB body limit, so a client that trickles its body holds only
-     what it sent. A body of several frames without a length is then copied into one buffer,
-     freeing each frame as it is copied. One tenant may hold half of the request memory, so a few
-     slow or large requests of one tenant cannot block the others. Requests of a tenant that
-     holds its half wait for its other requests to return memory, like requests wait for the
+     written. Then the other headers are checked: a repeated or malformed `X-Scope-OrgID` or a
+     malformed `Content-Length` returns 400, and a starting or shutting-down ingester, full
+     memory of all tenants, or full local parts 503, all before the body is read. `X-Scope-OrgID` names the tenant, as
+     for `prom-router`.
+  2. The request reserves its body from the request memory as it arrives, in steps of up to
+     64KiB, up to its `Content-Length`, the 32MiB body limit, and what one tenant may hold, so a
+     client that trickles its body holds only what it sent. The body is then copied into one
+     buffer, freeing each piece as it is copied. One tenant may hold half of the request memory,
+     so a few slow or large requests of one tenant cannot block the others. Requests of a tenant
+     that holds its half wait for its other requests to return memory, like requests wait for the
      request memory. Memory goes to whichever waiting request fits first, so a large request that
      waits never holds up smaller ones.
   3. The body must arrive within 30s, or the request returns 503 and frees its memory.
   4. The request reserves what decoding is expected to use, estimated from the decompressed size
-     its Snappy header declares, or for zstd from its size and what its first frame declares, and
-     cut down to what its tenant has left, the estimate of the decoded batch first. A zstd request reserves up front at most half of that for its decompressed bytes, plus
-     up to 1MiB of expanded labels, so all of it when the tenant has 2MiB or less left. Then it
-     takes a decode slot: there is one per core, but the pooled decoders, 4MiB each, take at most
-     a quarter of the request memory, so 16 slots with the default 1GiB of memory.
+     its Snappy header declares, or for zstd from its size and the content size its first frame
+     declares. The estimate is cut down to fit its tenant's half less its body, the room. A Snappy
+     request reserves at most half of the room, unless its declared size and 1MiB of expanded
+     labels take more. A zstd request reserves at most half of the room for its decompressed
+     bytes and the decoded batch, plus up to 1MiB of expanded labels. Then it takes a decode
+     slot: there is one per core, but the pooled decoders, 4MiB each, take at most a quarter of
+     the request memory, so 16 slots with the default 1GiB of memory.
      The decoder rejects requests whose decompressed bytes or expanded labels outgrow what was
      reserved, and they are decoded again with four times as much reserved, after returning what
      they held beyond their body, at most eight times in all.

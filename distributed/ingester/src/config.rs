@@ -85,8 +85,11 @@ pub struct IngesterConfig {
     pub max_request_bytes: usize,
     /// Part of [`max_request_bytes`](Self::max_request_bytes) that the requests of one tenant may
     /// hold together, so that a few slow or large requests of one tenant cannot block all others.
-    /// A request that needs more than this on its own returns 413: one whose body and declared
-    /// decompressed size, plus the least room for labels, do not fit.
+    /// It is capped at `max_request_bytes` less the memory of the pooled decoders.
+    ///
+    /// A request that needs more than this on its own returns 413: one whose body, or whose body
+    /// and declared decompressed size, do not fit. Its room for expanded labels shrinks to what is
+    /// left, and a request whose labels then outgrow that fails with 413 from the decoder.
     ///
     /// Enforced by the server that reads request bodies, not by
     /// [`Ingester::push_rw2`](crate::Ingester::push_rw2).
