@@ -1590,37 +1590,60 @@ mod tests {
     }
 
     /// A scan panics after it retired some series and before it started the epoch after them.
-    /// Later evictions still run, start that epoch, and wait for what started before it.
+    /// Later evictions still run, start that epoch, and wait for what started before it. With
+    /// `prior_epoch`, an earlier eviction already drained its epoch, so without starting the new
+    /// one the retired series would look free to go.
     #[test]
     fn eviction_goes_on_after_a_panic_during_one() {
-        let mut table = table(EVICT_AT_ONCE);
-        let ids: Vec<String> = (0..2 * EVICT_SCAN_SLOTS + 1)
-            .map(|i| i.to_string())
-            .collect();
-        let refs: Vec<_> = ids
-            .iter()
-            .map(|id| table.register("up", [("id", id.as_str())]).unwrap())
-            .collect();
-        // Staged before the series are retired, so they must not be freed until it is flushed.
-        let mut appender = table.appender();
-        appender.append(refs[0], Sample::new(1, 1.0)).unwrap();
-        let mut panicked = false;
-        table.inner.between_scan_parts.set(move || {
-            if !std::mem::replace(&mut panicked, true) {
-                panic!("panic while evicting");
+        for prior_epoch in [false, true] {
+            let mut table = table(EVICT_AT_ONCE);
+            if prior_epoch {
+                table.register("up", [("id", "seed")]).unwrap();
+                table.evict_idle();
+                assert!(!table.inner.registry().has_retired());
             }
-        });
-        let evict = std::panic::AssertUnwindSafe(|| table.evict_idle());
-        assert!(std::panic::catch_unwind(evict).is_err());
-        assert!(table.inner.registry().has_retired());
+            let ids: Vec<String> = (0..2 * EVICT_SCAN_SLOTS + 1)
+                .map(|i| i.to_string())
+                .collect();
+            let refs: Vec<_> = ids
+                .iter()
+                .map(|id| table.register("up", [("id", id.as_str())]).unwrap())
+                .collect();
+            let series_bytes = table.series_bytes();
+            // Staged before the series are retired, so they must not be freed until it is flushed.
+            let mut appender = table.appender();
+            appender.append(refs[0], Sample::new(1, 1.0)).unwrap();
+            let mut panicked = false;
+            table.inner.between_scan_parts.set(move || {
+                if !std::mem::replace(&mut panicked, true) {
+                    panic!("panic while evicting");
+                }
+            });
+            let evict = std::panic::AssertUnwindSafe(|| table.evict_idle());
+            assert!(std::panic::catch_unwind(evict).is_err());
+            assert!(table.inner.registry().has_retired());
+            assert_eq!(
+                table.series_bytes(),
+                series_bytes,
+                "prior_epoch={prior_epoch}"
+            );
 
-        table.evict_idle();
-        assert_eq!(table.inner.registry().num_slots(), ids.len());
-        appender.commit();
-        table.evict_idle();
-        assert_eq!(table.inner.registry().num_slots(), ids.len());
-        assert_eq!(flush_all(&table).len(), 1);
-        assert!(table.is_unused(), "retired series were not freed");
+            table.evict_idle();
+            assert_eq!(
+                table.series_bytes(),
+                series_bytes,
+                "prior_epoch={prior_epoch}"
+            );
+            appender.commit();
+            table.evict_idle();
+            assert_eq!(
+                table.series_bytes(),
+                series_bytes,
+                "prior_epoch={prior_epoch}"
+            );
+            assert_eq!(flush_all(&table).len(), 1);
+            assert!(table.is_unused(), "retired series were not freed");
+        }
     }
 
     /// An eviction starts right after another one stopped, and is still running when that one

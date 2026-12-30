@@ -95,9 +95,16 @@ pub const DEFAULT_MAX_EXPANDED_LABEL_BYTES: usize = 4 * DEFAULT_MAX_BODY_BYTES;
 /// Limits of one [`Rw2Decoder::decode_http_with_limits`] call that are tighter than its
 /// [`Rw2Config`], for example to keep a request within the memory reserved for it.
 ///
-/// Each limit only tightens the matching [`Rw2Config`] limit, never raises it. Exceeding a limit
-/// that this tightens below the config fails with [`IngestError::DecodeLimitExceeded`] naming it.
-/// Exceeding the config fails with [`IngestError::PayloadTooLarge`], as without these limits.
+/// Each limit only tightens the matching [`Rw2Config`] limit, never raises it. A limit that this
+/// tightens below the config is checked in place of the config's, so exceeding it fails with
+/// [`IngestError::DecodeLimitExceeded`] naming it, even if the payload exceeds the config too, for
+/// example when a Snappy header or a Zstd frame declares a decoded size above both. Exceeding a
+/// limit that this leaves at the config fails with [`IngestError::PayloadTooLarge`], as without
+/// these limits. See [`Rw2Decoder::decode_compressed_with_limits`].
+///
+/// Budget for more than the decoded byte limit when the body is Zstd: a frame whose window is
+/// above the limit is decoded until one block past it, and `ruzstd` does not cap the literals of a
+/// compressed block at the 128 KiB block size, so that one block can allocate about 2.25 MiB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DecodeLimits {
@@ -656,9 +663,11 @@ impl Rw2Decoder {
     /// configured decompressed size and expanded label limits for this call.
     ///
     /// Exceeding a limit that `limits` tightens below the config fails with
-    /// [`IngestError::DecodeLimitExceeded`], which names the limit. A body over
-    /// [`Rw2Config::max_compressed_bytes`], or one that exceeds a limit of the config, fails with
-    /// [`IngestError::PayloadTooLarge`].
+    /// [`IngestError::DecodeLimitExceeded`], which names the limit. That limit is checked in place
+    /// of the config's, so this is also the error when the payload exceeds both, including a Snappy
+    /// header or Zstd frame that declares its decoded size up front. A body over
+    /// [`Rw2Config::max_compressed_bytes`], or one that exceeds a limit that `limits` leaves at the
+    /// config, fails with [`IngestError::PayloadTooLarge`].
     pub fn decode_compressed_with_limits(
         &mut self,
         encoding: Compression,
@@ -2135,6 +2144,14 @@ mod tests {
             let err = decode(&mut tight, limits).unwrap_err();
             assert_eq!(too_large(&err), Some(wire.len() - 1), "got: {err}");
         }
+        // The Snappy header declares more than the config allows too, but a tightened limit is
+        // checked in place of the config's, so the tightened one is reported.
+        let err = decode(&mut tight, DecodeLimits::new(16, usize::MAX)).unwrap_err();
+        assert_eq!(
+            exceeded(&err),
+            Some((DecodeLimit::DecodedBytes, 16)),
+            "got: {err}"
+        );
         let (ok, _) = decode(&mut decoder, Rw2Config::default().decode_limits()).unwrap();
         assert_eq!(ok.batch.num_rows(), 16);
 

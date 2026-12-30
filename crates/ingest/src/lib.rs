@@ -16,6 +16,11 @@
 //! Decodes wire metric payloads (currently Prometheus Remote Write `2.0-rc.7` via [`Rw2Decoder`])
 //! into canonical `prometheus-schema` (`chunk_hot_variant_v1`) Apache Arrow `RecordBatch`es.
 
+/// Counts the allocations of each test thread, for tests that bound what decoding allocates.
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: benchfmt::CountingAlloc = benchfmt::CountingAlloc::new();
+
 mod decompress;
 mod error;
 #[cfg(feature = "flight")]
