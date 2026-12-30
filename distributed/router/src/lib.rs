@@ -122,10 +122,12 @@ impl RouterError {
                 if failures.iter().any(|f| is_internal_error(&f.error)) {
                     return 500;
                 }
-                if failures
-                    .iter()
-                    .any(|f| matches!(f.error, IngestError::PayloadTooLarge { .. }))
-                {
+                if failures.iter().any(|f| {
+                    matches!(
+                        f.error,
+                        IngestError::PayloadTooLarge { .. } | IngestError::TooLarge(_)
+                    )
+                }) {
                     return 413;
                 }
                 failures.first().map_or(500, |f| f.error.http_status_code())
@@ -178,6 +180,12 @@ impl RouterError {
                     _ => None,
                 }) {
                     return IngestError::PayloadTooLarge { limit };
+                }
+                if failures
+                    .iter()
+                    .any(|f| matches!(f.error, IngestError::TooLarge(_)))
+                {
+                    return IngestError::TooLarge(detail);
                 }
                 if failures.is_empty() {
                     return IngestError::Internal(detail);
@@ -464,6 +472,19 @@ mod tests {
         assert!(matches!(
             too_large.into_ingest_error(),
             IngestError::PayloadTooLarge { limit: 1024 }
+        ));
+
+        let never_fits = RouterError::PartialFailure {
+            written_samples: 0,
+            failures: vec![shard_failure(
+                "ingester-0",
+                IngestError::TooLarge("more samples than a table".to_owned()),
+            )],
+        };
+        assert_eq!(never_fits.http_status_code(), 413);
+        assert!(matches!(
+            never_fits.into_ingest_error(),
+            IngestError::TooLarge(_)
         ));
     }
 

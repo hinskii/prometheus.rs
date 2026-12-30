@@ -125,6 +125,80 @@ async fn write_commits_samples_for_the_tenant() {
 }
 
 #[tokio::test]
+async fn writes_without_a_tenant_go_to_the_configured_default_tenant() {
+    let dir = TempDir::new("http-default-tenant");
+    let (state, ingester) = setup(&dir, |c| c.default_tenant_id = "team-z".to_owned());
+    let app = router(state);
+    let body = rw2_body(&[Series {
+        labels: UP,
+        samples: &[(1_000, 1.0)],
+    }]);
+    let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    ingester.cut_parts().await.unwrap();
+    let tenants: Vec<_> = ingester
+        .list_parts()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.tenant_id)
+        .collect();
+    assert_eq!(tenants, ["team-z"]);
+}
+
+#[tokio::test]
+async fn write_larger_than_a_table_returns_413() {
+    let dir = TempDir::new("http-larger-than-a-table");
+    let (state, _ingester) = setup(&dir, |c| c.limits.per_tenant.max_table_samples = 1024);
+    let app = router(state);
+    let (status, headers) = send(
+        &app,
+        write_request(None, RW2_CONTENT_TYPE, many_samples(0, 2048)),
+    )
+    .await;
+    // Retrying cannot help, so it is not the 400 of other requests the ingester rejects either.
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(headers[SAMPLES_WRITTEN], "0");
+}
+
+#[tokio::test]
+async fn commits_take_a_decode_slot() {
+    use prometheus_ingest::{Compression, IngestError, Rw2Decoder};
+    use prometheus_router::{Peer, ShardForwarder};
+
+    let dir = TempDir::new("commit-slots");
+    let mut config = IngesterConfig::new(dir.path());
+    config.max_concurrent_decodes = 1;
+    config.queue_timeout = Duration::from_millis(50);
+    let ingester = Arc::new(Ingester::open(config).unwrap());
+    let (batch, _) = Rw2Decoder::new(ingester.config().rw2.clone())
+        .decode_compressed(
+            Compression::Snappy,
+            &rw2_body(&[Series {
+                labels: UP,
+                samples: &[(1_000, 1.0)],
+            }]),
+        )
+        .unwrap();
+    let forwarder = LocalForwarder::new(Arc::clone(&ingester));
+    let peer = Peer::new("local", "local");
+
+    // While decodes hold every slot, a commit waits for one, and gives up with 503 like they do.
+    let slot = ingester.requests().decode_slot().await.unwrap();
+    let err = forwarder
+        .forward(&peer, "a", batch.batch.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err.error, IngestError::Unavailable(_)), "{err}");
+    assert_eq!(err.written_samples, 0);
+    assert_eq!(ingester.memory_bytes(), 0, "nothing was committed");
+
+    drop(slot);
+    let written = forwarder.forward(&peer, "a", batch.batch).await.unwrap();
+    assert_eq!(written, 1);
+}
+
+#[tokio::test]
 async fn write_maps_errors_to_remote_write_status_codes() {
     let dir = TempDir::new("http-errors");
     let (state, ingester) = setup(&dir, |c| c.max_local_bytes = 1);

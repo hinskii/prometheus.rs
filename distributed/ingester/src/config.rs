@@ -100,7 +100,8 @@ pub struct IngesterConfig {
     /// more requests than cores do not add throughput. Requests take a slot only after their body
     /// is read.
     ///
-    /// The server that reads request bodies enforces this.
+    /// The server that reads request bodies enforces this, and `LocalForwarder` takes a slot for
+    /// each commit too, so that the slots bound decodes and commits together.
     /// [`Ingester::push_rw2`](crate::Ingester::push_rw2) only keeps this many decoders between
     /// requests, and decodes any number of requests at a time.
     pub max_concurrent_decodes: usize,

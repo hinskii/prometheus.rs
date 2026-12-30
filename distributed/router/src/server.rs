@@ -56,6 +56,8 @@ const STOPPING_HEADER: &str = "x-prometheus-stopping";
 pub struct HttpState {
     router: Arc<Router>,
     rw2_config: Rw2Config,
+    /// Tenant of writes without an `X-Scope-OrgID` header.
+    default_tenant: String,
     body_read_timeout: Duration,
     requests: Arc<RequestBudget>,
     /// Idle decoders, at most [`RequestBudget::decode_slots`]. Each keeps scratch buffers sized by
@@ -72,6 +74,7 @@ impl HttpState {
         Self {
             router,
             rw2_config,
+            default_tenant: DEFAULT_TENANT_ID.to_owned(),
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             requests: Arc::new(RequestBudget::new(&RequestLimits::default())),
             decoders: Mutex::default(),
@@ -89,6 +92,14 @@ impl HttpState {
         }
         self.body_read_timeout = timeout;
         Ok(self)
+    }
+
+    /// Sets the tenant of writes without an `X-Scope-OrgID` header, [`DEFAULT_TENANT_ID`] by
+    /// default. It is not checked here: the forwarder checks it like any other tenant.
+    #[must_use]
+    pub fn with_default_tenant(mut self, tenant_id: impl Into<String>) -> Self {
+        self.default_tenant = tenant_id.into();
+        self
     }
 
     /// Sets the memory budget and decode slots of write requests, for example one shared with an
@@ -291,7 +302,7 @@ impl WriteHeaders {
     /// Negotiates the `Content-Type` and `Content-Encoding` first, so that a request in a format
     /// this does not speak gets 415 with what it does, then reads the other headers. Once
     /// negotiated, errors carry the written-count headers.
-    fn parse(headers: &HeaderMap) -> Result<Self, Response> {
+    fn parse(headers: &HeaderMap, default_tenant: &str) -> Result<Self, Response> {
         // Like Go's `r.Header.Get`, only the first `Content-Type` counts.
         // A missing Content-Type is rejected by the decoder with 415.
         let content_type = match headers.get(CONTENT_TYPE).map(HeaderValue::to_str) {
@@ -317,7 +328,7 @@ impl WriteHeaders {
 
         // Negotiated: from here on every response says what was written.
         let invalid = |message: String| error_response(&WriteError::InvalidHeader(message));
-        let tenant_id = extract_http_tenant(headers)
+        let tenant_id = extract_http_tenant(headers, default_tenant)
             .map_err(|message| invalid(message.to_owned()))?
             .to_owned();
         let content_length = match headers.get(CONTENT_LENGTH) {
@@ -344,7 +355,7 @@ async fn rw2_write_handler(State(state): State<Arc<HttpState>>, request: Request
     let (parts, body) = request.into_parts();
     // Everything that rejects the request without reading its body comes first, starting with
     // content negotiation.
-    let headers = match WriteHeaders::parse(&parts.headers) {
+    let headers = match WriteHeaders::parse(&parts.headers, &state.default_tenant) {
         Ok(headers) => headers,
         Err(response) => return response,
     };
@@ -599,10 +610,13 @@ fn validate_tenant_value(raw: &str) -> Result<&str, &'static str> {
     Ok(trimmed)
 }
 
-fn extract_http_tenant(headers: &HeaderMap) -> Result<&str, &'static str> {
+fn extract_http_tenant<'a>(
+    headers: &'a HeaderMap,
+    default_tenant: &'a str,
+) -> Result<&'a str, &'static str> {
     let mut values = headers.get_all(TENANT_HEADER).iter();
     let Some(first) = values.next() else {
-        return Ok(DEFAULT_TENANT_ID);
+        return Ok(default_tenant);
     };
     if values.next().is_some() {
         return Err("multiple x-scope-orgid headers are not allowed");
@@ -860,31 +874,35 @@ mod tests {
     #[test]
     fn extract_http_tenant_validates_present_header_and_defaults_when_missing() {
         let headers = HeaderMap::new();
-        assert_eq!(extract_http_tenant(&headers), Ok(DEFAULT_TENANT_ID));
+        assert_eq!(
+            extract_http_tenant(&headers, DEFAULT_TENANT_ID),
+            Ok(DEFAULT_TENANT_ID)
+        );
+        assert_eq!(extract_http_tenant(&headers, "team-z"), Ok("team-z"));
 
         let mut valid = HeaderMap::new();
         valid.insert(TENANT_HEADER, HeaderValue::from_static("team-a"));
-        assert_eq!(extract_http_tenant(&valid), Ok("team-a"));
+        assert_eq!(extract_http_tenant(&valid, "team-z"), Ok("team-a"));
 
         let mut non_ascii = HeaderMap::new();
         non_ascii.insert(
             TENANT_HEADER,
             HeaderValue::from_bytes("équipe-a".as_bytes()).unwrap(),
         );
-        assert!(extract_http_tenant(&non_ascii).is_err());
+        assert!(extract_http_tenant(&non_ascii, DEFAULT_TENANT_ID).is_err());
 
         let mut empty = HeaderMap::new();
         empty.insert(TENANT_HEADER, HeaderValue::from_static(""));
-        assert!(extract_http_tenant(&empty).is_err());
+        assert!(extract_http_tenant(&empty, DEFAULT_TENANT_ID).is_err());
 
         let mut blank = HeaderMap::new();
         blank.insert(TENANT_HEADER, HeaderValue::from_static("   "));
-        assert!(extract_http_tenant(&blank).is_err());
+        assert!(extract_http_tenant(&blank, DEFAULT_TENANT_ID).is_err());
 
         let mut dup = HeaderMap::new();
         dup.append(TENANT_HEADER, HeaderValue::from_static("team-a"));
         dup.append(TENANT_HEADER, HeaderValue::from_static("team-b"));
-        assert!(extract_http_tenant(&dup).is_err());
+        assert!(extract_http_tenant(&dup, DEFAULT_TENANT_ID).is_err());
     }
 
     /// Reads `body` within a `limit` and a tenant limit of `tenant_limit`, returning the status of
