@@ -74,7 +74,8 @@ pub struct IngesterConfig {
     /// up to [`Rw2Config::max_decoded_bytes`], [`Rw2Config::max_expanded_label_bytes`], and
     /// [`max_tenant_request_bytes`](Self::max_tenant_request_bytes), and at most eight times in
     /// all.
-    /// A request that cannot reserve its memory within [`queue_timeout`] returns 429.
+    /// A request that cannot reserve its memory within [`queue_timeout`] returns 503, or 429 if
+    /// its tenant holds its share.
     ///
     /// Enforced by the server that reads request bodies, not by
     /// [`Ingester::push_rw2`](crate::Ingester::push_rw2): callers of the library must bound the
@@ -105,7 +106,8 @@ pub struct IngesterConfig {
     /// Longest time to read a request body. A request that takes longer returns 503, so that slow
     /// clients cannot hold request memory for long. Senders such as Prometheus give up after 30s.
     pub body_timeout: Duration,
-    /// Longest time a request waits for request memory or a decode slot before it returns 429.
+    /// Longest time a request waits for request memory or a decode slot before it returns 503, or
+    /// 429 if it waits for its tenant's share.
     pub queue_timeout: Duration,
     /// Worker threads of the runtime that builds, compresses, and writes parts.
     ///

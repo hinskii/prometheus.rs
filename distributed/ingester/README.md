@@ -86,18 +86,21 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   3. The body must arrive within 30s, or the request returns 503 and frees its memory.
   4. The request reserves what decoding is expected to use, estimated from the decompressed size
      its Snappy header declares, or for zstd from its size and the content size its first frame
-     declares. The estimate is cut down to fit its tenant's half less its body, the room. A Snappy
-     request reserves at most half of the room, unless its declared size and 1MiB of expanded
-     labels take more. A zstd request reserves at most half of the room for its decompressed
-     bytes and the decoded batch, plus up to 1MiB of expanded labels. Then it takes a decode
+     declares. The estimate is cut down to fit its tenant's half less its body, the room. A
+     request reserves at most half of the room, unless its declared decompressed size and up to
+     1MiB of expanded labels, at most half of what the declared size leaves, take more; a declared
+     size larger than the room returns 413 at once. Without a declared size, a zstd request
+     reserves at most half of the room for its decompressed bytes and the decoded batch, plus up to
+     1MiB of expanded labels. Widening a limit keeps the decoded batch within half of the room
+     too. Then it takes a decode
      slot: there is one per core, but the pooled decoders, 4MiB each, take at most a quarter of
      the request memory, so 16 slots with the default 1GiB of memory.
      The decoder rejects requests whose decompressed bytes or expanded labels outgrow what was
      reserved, and they are decoded again with four times as much reserved, after returning what
      they held beyond their body, at most eight times in all.
 
-  Waiting for memory, also for the tenant's half of it, or for a decode slot ends after 1s with
-  429. A request that needs more memory than one tenant may hold returns 413.
+  Waiting for memory or for a decode slot ends after 1s with 503, and waiting for the tenant's half
+  of the memory with 429. A request that needs more memory than one tenant may hold returns 413.
 - Parts are compressed and written on a runtime of their own (`--ingester.cut-threads`, default a
   quarter of the cores), so that a cut never occupies the threads that accept connections, read
   request bodies, and answer `/-/ready`. At most `--ingester.cut-threads` tenants without samples

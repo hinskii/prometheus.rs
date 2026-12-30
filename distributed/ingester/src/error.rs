@@ -183,11 +183,12 @@ impl Error {
     /// on other 4xx responses, except that a 415 may be retried with another protocol. Prometheus
     /// retries 429 only with `retry_on_http_429`, which is off by default.
     ///
-    /// So rejections that pass once cuts or uploads catch up return 503: full memory of all
-    /// tenants, full local parts, shutdown, and a tenant whose samples wait too long for a part,
-    /// because cuts fail or fall behind. The sender, or a router, can write elsewhere meanwhile.
-    /// Limits that a tenant's own writes reach return 429: its sample memory, its share of memory,
-    /// and [`max_tenants`](prometheus_storage::TenantLimits::max_tenants). That last one caps the
+    /// So rejections that pass once cuts, uploads, or other requests catch up return 503: full
+    /// memory of all tenants, full request memory, no free decode slot, full local parts,
+    /// shutdown, and a tenant whose samples wait too long for a part, because cuts fail or fall
+    /// behind. The sender, or a router, can write elsewhere meanwhile. Limits that a tenant's own
+    /// writes reach return 429: its sample memory, its share of memory and of request memory, and
+    /// [`max_tenants`](prometheus_storage::TenantLimits::max_tenants). That last one caps the
     /// tenants of the whole ingester, but a cut does not lift it, because a tenant's slot is freed
     /// only once its series are idle. Senders that do not retry 429 drop those writes, as they do
     /// for the rate limits of other Remote Write receivers.
@@ -199,11 +200,11 @@ impl Error {
         use prometheus_storage::Error as S;
         match self {
             Self::InvalidTenant { .. } | Self::InvalidHeader(_) | Self::BodyRead(_) => 400,
-            Self::RequestMemoryFull { .. }
-            | Self::TenantRequestMemoryFull { .. }
-            | Self::DecodersBusy => 429,
+            Self::TenantRequestMemoryFull { .. } => 429,
             Self::RequestTooLarge { .. } => 413,
-            Self::BodyTimeout(_)
+            Self::RequestMemoryFull { .. }
+            | Self::DecodersBusy
+            | Self::BodyTimeout(_)
             | Self::FlushBehind { .. }
             | Self::Closed
             | Self::NotReady
@@ -259,7 +260,7 @@ mod tests {
                 415,
             ),
             (Error::LocalPartsFull { used: 2, limit: 1 }, 503),
-            (Error::RequestMemoryFull { limit: 1 }, 429),
+            (Error::RequestMemoryFull { limit: 1 }, 503),
             (
                 Error::TenantRequestMemoryFull {
                     tenant_id: "a".into(),
@@ -267,7 +268,7 @@ mod tests {
                 },
                 429,
             ),
-            (Error::DecodersBusy, 429),
+            (Error::DecodersBusy, 503),
             (Error::RequestTooLarge { bytes: 2, limit: 1 }, 413),
             (Error::BodyTimeout(Duration::from_secs(1)), 503),
             (Error::BodyRead("x".into()), 400),

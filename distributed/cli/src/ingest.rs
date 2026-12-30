@@ -57,7 +57,7 @@ flags:
   --ingester.max-unflushed-age=<duration>   Reject a tenant's writes with 503, and fail /-/ready,
                                             once its samples waited this long to be cut
                                             (default three part intervals)
-  --ingester.max-local-bytes=<bytes>        Reject writes with 429 once local parts take this
+  --ingester.max-local-bytes=<bytes>        Reject writes with 503 once local parts take this
                                             much (default 10GiB)
   --ingester.max-memory-bytes=<bytes>       Memory of the ingester: a quarter for requests, 128MiB
                                             per part being written, the rest for samples and
@@ -502,6 +502,8 @@ fn split_number(value: &str) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use prometheus_ingester::http::Readiness;
 
     use super::*;
@@ -766,6 +768,15 @@ mod tests {
         )
     }
 
+    /// The head of a write of `len` bytes of body for `tenant`.
+    fn tenant_write_head(len: usize, tenant: &str) -> String {
+        format!(
+            "POST /api/v1/write HTTP/1.1\r\nHost: ingester\r\nContent-Type: {RW2_CONTENT_TYPE}\r\n\
+             Content-Encoding: snappy\r\nContent-Length: {len}\r\nX-Scope-OrgID: {tenant}\r\n\
+             Connection: close\r\n\r\n"
+        )
+    }
+
     /// A served ingester, see [`start`].
     struct Served {
         addr: std::net::SocketAddr,
@@ -853,26 +864,42 @@ mod tests {
         let written = start_request(addr, &write_head(body.len()), &body).await;
         assert_eq!(status(written).await, "HTTP/1.1 204 No Content");
 
-        // A write still in flight holds off the last cut, while `/-/ready` says it is stopping.
-        let slow = start_request(addr, &write_head(body.len()), &body[..1]).await;
+        // A write still in flight, of another tenant, holds off the last cut, while `/-/ready`
+        // says it is stopping.
+        let mut slow =
+            start_request(addr, &tenant_write_head(body.len(), "team-b"), &body[..1]).await;
         wait_for_request_bytes(&ingester, 1).await;
         shutdown.send(()).unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(state.readiness(), Readiness::Stopping);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.readiness() != Readiness::Stopping {
+            assert!(Instant::now() < deadline, "never started stopping");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         assert!(!task.is_finished(), "returned before the write finished");
+        assert!(!ingester.is_closed(), "closed before the write finished");
         assert!(ingester.list_parts().unwrap().is_empty());
 
-        // Once it finishes, the samples in memory are cut and the ingester stops.
-        drop(slow);
+        // The write is still admitted and committed once its body arrives, and then the samples
+        // of both tenants are cut and the ingester stops.
+        {
+            use tokio::io::AsyncWriteExt;
+            slow.write_all(&body[1..]).await.unwrap();
+        }
+        assert_eq!(status(slow).await, "HTTP/1.1 204 No Content");
         let result = tokio::time::timeout(Duration::from_secs(10), task)
             .await
             .expect("shutdown hung after the write finished")
             .unwrap();
         assert_eq!(result, Ok(()));
         assert!(ingester.is_closed());
-        let parts = ingester.list_parts().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].tenant_id, DEFAULT_TENANT_ID);
+        let mut tenants: Vec<String> = ingester
+            .list_parts()
+            .unwrap()
+            .into_iter()
+            .map(|part| part.tenant_id)
+            .collect();
+        tenants.sort();
+        assert_eq!(tenants, [DEFAULT_TENANT_ID, "team-b"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

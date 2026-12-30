@@ -1162,7 +1162,13 @@ mod tests {
             &[&[0x78][..], &(1u64 << 20).to_le_bytes()].concat(),
             1000,
         );
-        let forged = zstd_header(0xe0, &(64u64 << 20).to_le_bytes(), 10);
+        // Not single-segment, whose window would be its 64 MiB content size, over the window
+        // limit: FHD 0xc0 with an 8-byte content size and a 1 MiB window.
+        let forged = zstd_header(
+            0xc0,
+            &[&[0x50][..], &(64u64 << 20).to_le_bytes()].concat(),
+            10,
+        );
         for (name, body) in [
             ("reserved", reserved),
             ("dict", dict),
@@ -1185,8 +1191,13 @@ mod tests {
     fn zstd_rejects_content_sizes_the_body_cannot_hold() {
         let mut dec = Decompressor::new();
         // Declares 64 MiB in a body of a few bytes: rejected as malformed, not as too large, so
-        // that a caller does not retry it with a larger limit.
-        let forged = zstd_header(0xe0, &(64u64 << 20).to_le_bytes(), 10);
+        // that a caller does not retry it with a larger limit. Not single-segment, whose window
+        // would be its content size, over the window limit: a 1 MiB window.
+        let forged = zstd_header(
+            0xc0,
+            &[&[0x50][..], &(64u64 << 20).to_le_bytes()].concat(),
+            10,
+        );
         let err = dec
             .decompress(
                 Compression::Zstd,
@@ -1197,6 +1208,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, IngestError::Decompress(_)), "got: {err}");
+        assert!(err.to_string().contains("declares"), "got: {err}");
     }
 
     #[test]
@@ -1653,9 +1665,10 @@ mod tests {
         assert!(matches!(err, IngestError::Decompress(_)), "got: {err:?}");
         assert!(err.to_string().contains("checksum"), "got: {err}");
 
-        // Header-only frame declaring 10 MiB FCS under DEFAULT_MAX_BODY_BYTES (32 MiB) reaches the
-        // speculative reserve cap, fails on truncated blocks with 400 Decompress, and never
-        // preallocates multi-MiB capacity.
+        // A frame declaring 10 MiB FCS under DEFAULT_MAX_BODY_BYTES (32 MiB), followed by enough
+        // zero bytes for 10 MiB of blocks, so that the content-size check lets it through, but not
+        // valid ones, reaches the speculative reserve cap, fails on truncated blocks with 400
+        // Decompress, and never preallocates multi-MiB capacity.
         let mut fresh_dec = Decompressor::new();
         let mut forged_fcs = vec![
             0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
@@ -1663,6 +1676,7 @@ mod tests {
             0x00, // Window_Descriptor: 1 KiB
         ];
         forged_fcs.extend_from_slice(&(10u32 * 1024 * 1024).to_le_bytes());
+        forged_fcs.resize(forged_fcs.len() + 320, 0);
         let err = fresh_dec
             .decompress(
                 Compression::Zstd,
@@ -1673,6 +1687,8 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, IngestError::Decompress(_)), "got: {err:?}");
-        assert!(fresh_dec.buf.capacity() <= 1024);
+        assert!(!err.to_string().contains("declares"), "got: {err}");
+        // At most 16 bytes per compressed byte after the header.
+        assert!(fresh_dec.buf.capacity() <= 320 * 16);
     }
 }

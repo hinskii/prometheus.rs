@@ -112,8 +112,8 @@ impl AppState {
 ///    with an `Accept-Encoding` header. Once both are accepted, every response carries the Remote
 ///    Write 2.0 written-count headers, zero unless samples were written. Then its other headers
 ///    are checked, and it returns 400 for malformed ones, 503 while the ingester starts or shuts
-///    down or the tenant's samples wait too long for a part, and 429 if memory or local parts are
-///    full.
+///    down, the tenant's samples wait too long for a part, or the memory of all tenants or local
+///    parts are full, and 429 if the tenant is over its memory or a new tenant is one too many.
 /// 2. It returns 413 for a `Content-Length` over [`Rw2Config::max_compressed_bytes`] or over what
 ///    one tenant may hold.
 /// 3. Its body is read within [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout),
@@ -125,7 +125,8 @@ impl AppState {
 ///    slots, and is decoded and committed on a blocking thread.
 ///
 /// Waiting for memory or a slot ends after
-/// [`IngesterConfig::queue_timeout`](crate::IngesterConfig::queue_timeout) with 429.
+/// [`IngesterConfig::queue_timeout`](crate::IngesterConfig::queue_timeout): with 503 if the memory
+/// of all requests or the decode slots are taken, and with 429 if the tenant's share is.
 ///
 /// [`Rw2Config::max_compressed_bytes`]: prometheus_ingest::Rw2Config::max_compressed_bytes
 pub fn router(state: Arc<AppState>) -> Router {

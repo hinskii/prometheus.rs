@@ -734,7 +734,7 @@ async fn bodies_reserve_memory_only_as_it_arrives() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_request_memory_returns_429_after_a_short_wait() {
+async fn full_request_memory_returns_503_after_a_short_wait() {
     let dir = TempDir::new("http-busy");
     let (state, ingester) = setup(&dir, tight_requests);
     let addr = serve(Arc::clone(&state)).await;
@@ -746,8 +746,9 @@ async fn full_request_memory_returns_429_after_a_short_wait() {
         slow.push(start_slow_write(addr, &ingester, tenant, REQUEST_BYTES / 2).await);
     }
     let started = Instant::now();
+    // A limit of the whole ingester, which senders retry, unlike the 429 of a tenant's share.
     let (status, _) = send(&app, small_write("team-a")).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     // After the queue timeout, not after the slow bodies time out.
     assert!(started.elapsed() < Duration::from_secs(2));
 
