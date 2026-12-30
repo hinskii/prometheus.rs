@@ -387,7 +387,7 @@ impl Ingester {
         let mut written = Rw2ResponseHeaders::from(stats);
         let staged = self.commit_chunk_batch(tenant_id, &batch.batch)?;
         if staged.rejected_series > 0 {
-            written.written_samples = staged.samples as u64;
+            written.written_samples = staged.accepted_samples as u64;
             return Err(Error::SeriesLimit {
                 tenant_id: tenant_id.to_owned(),
                 rejected_series: staged.rejected_series,
@@ -466,7 +466,7 @@ impl Ingester {
         }
         // Every row was left out because its series did not fit, so there is nothing to commit,
         // and a new tenant would hold a `max_tenants` slot without samples until the next cut.
-        if staged.samples == 0 {
+        if staged.accepted_samples == 0 {
             drop(open);
             drop(appender);
             self.forget_if_created(created, table);
@@ -1854,7 +1854,7 @@ mod tests {
         let batch = fixture_batch(&ingester);
 
         let staged = ingester.commit_chunk_batch("new", &batch).unwrap();
-        assert_eq!(staged.samples, 0);
+        assert_eq!(staged.accepted_samples, 0);
         assert!(staged.rejected_series > 0);
         assert!(
             ingester.tenants.get("new").is_none(),
