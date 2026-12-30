@@ -239,7 +239,21 @@ mod tests {
         }
         assert_eq!(tenants(), ["fast"]);
 
+        // The last cut writes `slow` once its lock is free, and `finish` still waits for the
+        // running cut.
         drop(busy);
+        while tenants() != ["fast", "slow"] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the last cut did not write the slow tenant"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::task::yield_now().await;
+        assert!(
+            !finished.is_finished(),
+            "finished without waiting for the running cut"
+        );
         written.send(()).unwrap();
         let report = finished.await.unwrap().unwrap();
         assert_eq!(report.parts, 2);

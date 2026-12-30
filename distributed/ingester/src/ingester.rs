@@ -117,7 +117,7 @@ pub struct Ingester {
     /// every push, so that no push commits after `close` returns.
     open: StdRwLock<bool>,
     /// Flushes running, see [`request_flush_for_memory`](Self::request_flush_for_memory).
-    flushing: AtomicUsize,
+    flushes: Arc<Flushes>,
     /// Tenant cut tasks spawned.
     #[cfg(test)]
     cut_tasks: AtomicUsize,
@@ -176,16 +176,59 @@ impl Drop for CutGuard {
     }
 }
 
-/// Marks a flush as running, see [`Ingester::request_flush_for_memory`]. When the last one ends,
-/// it wakes the cut loop if memory is still under pressure, also if its cut was cancelled.
-struct Flushing<'a>(&'a Ingester);
+/// The flushes that run, see [`Ingester::request_flush_for_memory`].
+#[derive(Debug)]
+struct Flushes {
+    /// Flushes running, each counted by a [`Flushing`].
+    running: AtomicUsize,
+    /// Set when memory pressure asked for a flush while one ran.
+    requested: AtomicBool,
+    /// See [`Ingester::flush_needed`].
+    flush_needed: Arc<tokio::sync::Notify>,
+}
 
-impl Drop for Flushing<'_> {
-    fn drop(&mut self) {
-        if self.0.flushing.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.request_flush_for_memory();
+impl Flushes {
+    /// Wakes the cut loop if no flush runs, and otherwise leaves it to the last one to end.
+    fn request(&self) {
+        if self.running.load(Ordering::SeqCst) == 0 {
+            self.flush_needed.notify_one();
+            return;
+        }
+        self.requested.store(true, Ordering::SeqCst);
+        // The last flush may have ended before the request was recorded.
+        if self.running.load(Ordering::SeqCst) == 0 && self.requested.swap(false, Ordering::SeqCst)
+        {
+            self.flush_needed.notify_one();
         }
     }
+}
+
+/// Marks a flush as running until dropped, see [`Ingester::request_flush_for_memory`]. The cut
+/// and each of its tenant tasks hold it, so that a flush runs until its last part is written, also
+/// if the cut was cancelled. When the last flush ends, it wakes the cut loop only if memory
+/// pressure asked for a flush meanwhile, so that a flush that frees nothing, for example because
+/// it skips a busy tenant, does not start the next one right away.
+struct Flushing(Arc<Flushes>);
+
+impl Drop for Flushing {
+    fn drop(&mut self) {
+        let flushes = &self.0;
+        if flushes.running.fetch_sub(1, Ordering::SeqCst) == 1
+            && flushes.requested.swap(false, Ordering::SeqCst)
+        {
+            flushes.flush_needed.notify_one();
+        }
+    }
+}
+
+/// Returns `true` if a cut of the tenant of `table` has something to do: a table was sealed since
+/// `sealed_before`, a [`next_sealed_id`](MemTable::next_sealed_id) read earlier, or its committed
+/// samples hold `half_samples`, half of its sample memory. Samples staged in appenders count in
+/// [`sample_bytes`](MemTable::sample_bytes) but cannot be sealed, so only a table with committed
+/// samples counts.
+fn needs_flush(table: &MemTable, sealed_before: u64, half_samples: usize) -> bool {
+    table.next_sealed_id() > sealed_before
+        || (half_samples > 0 && !table.is_empty() && table.sample_bytes() >= half_samples)
 }
 
 /// Recounts local parts from disk, in case parts were deleted without
@@ -249,6 +292,12 @@ impl Ingester {
         let writers = Arc::new(Semaphore::new(config.max_concurrent_cuts));
         let parts = Arc::new(parts);
         let writing = Arc::default();
+        let flush_needed = Arc::<tokio::sync::Notify>::default();
+        let flushes = Arc::new(Flushes {
+            running: AtomicUsize::new(0),
+            requested: AtomicBool::new(false),
+            flush_needed: Arc::clone(&flush_needed),
+        });
         let recount = Arc::new(Recount {
             parts: Arc::clone(&parts),
             writing: Arc::clone(&writing),
@@ -265,12 +314,12 @@ impl Ingester {
             session: default_session(),
             cut_runtime,
             decoders: Mutex::default(),
-            flush_needed: Arc::default(),
+            flush_needed,
             tenant_cuts: Mutex::default(),
             writers,
             writing,
             open: StdRwLock::new(true),
-            flushing: AtomicUsize::new(0),
+            flushes,
             #[cfg(test)]
             cut_tasks: AtomicUsize::new(0),
         })
@@ -299,8 +348,8 @@ impl Ingester {
     /// [`Error::TenantOverShare`] when memory runs low and the tenant uses more than its share, and
     /// with [`Error::FlushBehind`] when the tenant's samples wait too long for a part. After
     /// [`close`](Self::close), it fails with [`Error::Closed`]. [`Error::http_status_code`] maps
-    /// the limits of the whole ingester to 503, which senders retry, and those of one tenant to
-    /// 429.
+    /// rejections that pass once cuts or uploads catch up to 503, which senders retry, and those
+    /// that a tenant's own writes cause, including `max_tenants`, to 429.
     ///
     /// This does not bound the memory of requests: the caller that reads request bodies enforces
     /// [`IngesterConfig::max_request_bytes`] and [`IngesterConfig::max_tenant_request_bytes`], and
@@ -415,6 +464,14 @@ impl Ingester {
             self.forget_if_created(created, table);
             return Err(Error::Closed);
         }
+        // Every row was left out because its series did not fit, so there is nothing to commit,
+        // and a new tenant would hold a `max_tenants` slot without samples until the next cut.
+        if staged.samples == 0 {
+            drop(open);
+            drop(appender);
+            self.forget_if_created(created, table);
+            return Ok(staged);
+        }
         appender.commit();
         drop(open);
         self.maybe_request_flush(tenant_id, &table, sealed_before);
@@ -426,8 +483,9 @@ impl Ingester {
     /// until the next cut.
     ///
     /// Batches register their series only after memory for their samples is reserved, so a batch
-    /// rejected for memory leaves nothing behind. Series registered before a later failure keep
-    /// the tenant until they are idle.
+    /// rejected for sample memory leaves nothing behind. Registering a series can still fail with
+    /// [`TotalFull`](prometheus_storage::Error::TotalFull), and the series of the batch registered
+    /// before that keep the tenant until they are idle.
     fn forget_if_created(&self, created: bool, table: Arc<MemTable>) {
         if created {
             drop(table);
@@ -596,7 +654,7 @@ impl Ingester {
     /// see [`request_flush_for_memory`](Self::request_flush_for_memory).
     fn maybe_request_flush(&self, tenant_id: &str, table: &MemTable, sealed_before: u64) {
         let max_samples = self.config.limits_for(tenant_id).max_sample_bytes;
-        if table.next_sealed_id() > sealed_before || table.sample_bytes() >= max_samples / 2 {
+        if needs_flush(table, sealed_before, max_samples / 2) {
             self.request_flush_for_tenant(tenant_id);
         }
         self.request_flush_for_memory();
@@ -615,20 +673,21 @@ impl Ingester {
         }
     }
 
-    /// Wakes the cut loop if [`flush_frees_memory`](Self::flush_frees_memory), unless a flush is
-    /// running. The memory of the tables that flush writes still counts until they are written,
-    /// so a second flush would seal the tables of more tenants than needed, into small parts. A
-    /// flush checks again when it ends, see [`Flushing`].
+    /// Wakes the cut loop if [`flush_frees_memory`](Self::flush_frees_memory), unless a flush or
+    /// a tick's cut is running. The memory of the tables that cut writes still counts until they
+    /// are written, so a second flush would seal the tables of more tenants than needed, into
+    /// small parts. The request is kept instead, and the last running cut wakes the loop when it
+    /// ends, see [`Flushing`].
     fn request_flush_for_memory(&self) {
-        if self.flushing.load(Ordering::SeqCst) == 0 && self.flush_frees_memory() {
-            self.flush_needed.notify_one();
+        if self.flush_frees_memory() {
+            self.flushes.request();
         }
     }
 
     /// Marks a flush as running until the returned guard is dropped.
-    fn start_flushing(&self) -> Flushing<'_> {
-        self.flushing.fetch_add(1, Ordering::SeqCst);
-        Flushing(self)
+    fn start_flushing(&self) -> Flushing {
+        self.flushes.running.fetch_add(1, Ordering::SeqCst);
+        Flushing(Arc::clone(&self.flushes))
     }
 
     /// Returns `true` if the samples of all tenants hold at least
@@ -734,7 +793,20 @@ impl Ingester {
     }
 
     async fn cut(&self, rotate_all: bool, skip_busy: bool) -> Result<CutReport> {
-        let _flushing = (!rotate_all).then(|| self.start_flushing());
+        self.cut_with(rotate_all, skip_busy, |_| {}).await
+    }
+
+    /// Like [`cut`](Self::cut), calling `nothing_claimed` with a tenant's table while the tenant's
+    /// lock is held and it had no sealed table to claim, where tests seal one.
+    async fn cut_with(
+        &self,
+        rotate_all: bool,
+        skip_busy: bool,
+        nothing_claimed: impl Fn(&MemTable),
+    ) -> Result<CutReport> {
+        // Ticks count too: they seal every table, so memory pressure needs no flush until they
+        // are written.
+        let flushing = Arc::new(self.start_flushing());
         // Each table's samples, taken once: writers and other cuts change them meanwhile, and a
         // sort whose keys change while it runs may panic.
         let mut tables: Vec<_> = self
@@ -762,9 +834,10 @@ impl Ingester {
         let mut evicted = false;
         for (tenant_id, table, samples) in tables {
             let max_samples = self.config.limits_for(&tenant_id).max_sample_bytes;
-            // Sealing a table without samples frees nothing, so memory pressure skips those.
+            // Sealing a table without committed samples frees nothing, so memory pressure skips
+            // those, also if appenders have staged samples in it.
             let rotate =
-                rotate_all || (excess > 0 && !table.is_empty()) || samples >= max_samples / 2;
+                rotate_all || (!table.is_empty() && (excess > 0 || samples >= max_samples / 2));
             // Nothing to seal, write, or evict.
             if !rotate && table.is_empty() {
                 continue;
@@ -781,12 +854,24 @@ impl Ingester {
             // Without a seal, there is something to write only if a table is sealed already. It is
             // claimed while the tenant's lock is held, so that its parts keep their order. Without
             // the lock, the task finds out once it has it.
-            let first = match (&guard, rotate) {
-                (Some(_), false) => match table.next_flush() {
+            let first = if guard.is_some() && !rotate {
+                let sealed_before = table.next_sealed_id();
+                match table.next_flush() {
                     Some(sealed) => Some(sealed),
-                    None => continue,
-                },
-                _ => None,
+                    None => {
+                        nothing_claimed(&table);
+                        // Pushes do not wake the cut loop for the tenant while its lock is held,
+                        // so check for what they sealed or committed meanwhile, as a task does
+                        // when it ends.
+                        drop(guard);
+                        if needs_flush(&table, sealed_before, max_samples / 2) {
+                            self.flush_needed.notify_one();
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
             };
             // Counted only for tenants this cut seals. A busy tenant that is skipped keeps its
             // active table, because its running cut writes only tables sealed before it started,
@@ -812,6 +897,7 @@ impl Ingester {
                 half_samples: max_samples / 2,
                 writer: self.part_writer(),
                 flush_needed: Arc::clone(&self.flush_needed),
+                _flushing: Arc::clone(&flushing),
             };
             #[cfg(test)]
             self.cut_tasks.fetch_add(1, Ordering::Relaxed);
@@ -873,7 +959,15 @@ impl Ingester {
     }
 
     /// Deletes a local part, for example once it is uploaded. Deleting a part that is already gone
-    /// succeeds.
+    /// succeeds. This does blocking file I/O, so async callers should run it with
+    /// [`tokio::task::spawn_blocking`].
+    ///
+    /// Fails with [`Error::InvalidTenant`] if the part's tenant ID is not valid, and with
+    /// [`Error::UnknownPart`] unless `part` is one that [`list_parts`](Self::list_parts) can
+    /// return: its path must be where its tenant and sequence number put it, its sequence number
+    /// must have been issued and not still be written, and it and its tenant's entry must be a
+    /// file and a directory, not symlinks. The bytes it frees are taken from the file's metadata,
+    /// not from [`Part::size_bytes`].
     pub fn remove_part(&self, part: &Part) -> Result<()> {
         self.parts.remove(part)
     }
@@ -919,6 +1013,8 @@ struct TenantCutTask {
     writer: PartWriter,
     /// See [`Ingester::flush_needed`].
     flush_needed: Arc<tokio::sync::Notify>,
+    /// Keeps the flush running until the task ends, see [`Flushing`].
+    _flushing: Arc<Flushing>,
 }
 
 impl TenantCutTask {
@@ -934,6 +1030,7 @@ impl TenantCutTask {
             half_samples,
             writer,
             flush_needed,
+            _flushing,
         } = self;
         if evict {
             let table = Arc::clone(&table);
@@ -1006,7 +1103,7 @@ impl TenantCutTask {
         // Pushes do not wake the cut loop for the tenant while this runs, because an early flush
         // would skip it. Write the tables sealed meanwhile now rather than at the next tick, and
         // seal the samples if they reached half of the tenant's memory.
-        if table.next_sealed_id() > sealed_before || table.sample_bytes() >= half_samples {
+        if needs_flush(&table, sealed_before, half_samples) {
             flush_needed.notify_one();
         }
         Ok(report)
@@ -1613,6 +1710,158 @@ mod tests {
         );
         drop(flushing);
         assert!(flush_was_requested(&ingester).await, "not woken after it");
+    }
+
+    #[tokio::test]
+    async fn a_flush_that_skips_a_busy_tenant_does_not_wake_the_cut_loop_when_it_ends() {
+        let dir = TempDir::new("flushing-noop");
+        let ingester = Ingester::open(shared_memory(&dir)).unwrap();
+        commit_many(&ingester, "a", 0, 9 * SEGMENT).unwrap();
+        assert!(ingester.flush_frees_memory());
+        let _ = flush_was_requested(&ingester).await;
+
+        // `a` is busy, so the flush frees nothing, and memory stays under pressure.
+        let busy = ingester.tenant_cut("a").lock().await;
+        assert_eq!(ingester.cut_in_background(false).await.unwrap().parts, 0);
+        assert!(ingester.flush_frees_memory());
+        assert!(
+            !flush_was_requested(&ingester).await,
+            "woken again by a flush that freed nothing"
+        );
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_during_a_tick_wakes_the_cut_loop_once_it_ends() {
+        let dir = TempDir::new("tick-flushing");
+        let ingester = Ingester::open(shared_memory(&dir)).unwrap();
+        commit_many(&ingester, "a", 0, 9 * SEGMENT).unwrap();
+        let _ = flush_was_requested(&ingester).await;
+
+        // As if an earlier cut of `a` were still writing, so that the tick waits for it.
+        let busy = ingester.tenant_cut("a").lock().await;
+        let (report, ()) = tokio::join!(ingester.cut_parts(), async {
+            tokio::task::yield_now().await;
+            // A tenant far below its own limits writes while memory is under pressure.
+            commit(&ingester, "b", 1_000);
+            let b = ingester.tenants.get("b").unwrap();
+            ingester.maybe_request_flush("b", &b, b.next_sealed_id());
+            assert!(
+                !flush_was_requested(&ingester).await,
+                "woken for memory while a tick runs"
+            );
+            drop(busy);
+        });
+        assert_eq!(report.unwrap().parts, 1);
+        assert!(flush_was_requested(&ingester).await, "not woken after it");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_flush_runs_until_its_tenant_tasks_end() {
+        let dir = TempDir::new("flushing-cancel");
+        let ingester = Ingester::open(shared_memory(&dir)).unwrap();
+        commit_many(&ingester, "a", 0, 9 * SEGMENT).unwrap();
+        let running = || ingester.flushes.running.load(Ordering::SeqCst);
+
+        // The flush seals `a` and its task waits for the tenant when the flush is cancelled.
+        let busy = ingester.tenant_cut("a").lock().await;
+        let cut = tokio::time::timeout(Duration::from_millis(20), ingester.flush_sealed()).await;
+        assert!(cut.is_err());
+        assert_eq!(running(), 1, "the flush ended with its cut");
+        let _ = flush_was_requested(&ingester).await;
+        ingester.request_flush_for_memory();
+        assert!(
+            !flush_was_requested(&ingester).await,
+            "woken for memory while the task writes"
+        );
+
+        drop(busy);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while running() > 0 {
+            assert!(Instant::now() < deadline, "the task never ended");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(tenants_with_parts(&ingester), ["a"]);
+        assert!(flush_was_requested(&ingester).await, "not woken after it");
+    }
+
+    #[tokio::test]
+    async fn a_table_sealed_while_an_early_flush_holds_the_tenant_wakes_the_cut_loop() {
+        let dir = TempDir::new("claim-window");
+        let ingester = Ingester::open(IngesterConfig::new(&dir.0)).unwrap();
+        commit(&ingester, "a", 1_000);
+        let _ = flush_was_requested(&ingester).await;
+
+        // The flush holds the lock of `a` and found nothing sealed, when a push seals a table.
+        let report = ingester
+            .cut_with(false, true, |table| {
+                commit(&ingester, "a", 2_000);
+                assert!(table.seal());
+                ingester.request_flush_for_tenant("a");
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.parts, 0);
+        assert!(
+            flush_was_requested(&ingester).await,
+            "left to the next tick"
+        );
+        assert_eq!(ingester.flush_sealed().await.unwrap().parts, 1);
+    }
+
+    #[tokio::test]
+    async fn samples_staged_in_an_appender_do_not_start_cuts() {
+        let dir = TempDir::new("staged");
+        let mut config = IngesterConfig::new(&dir.0);
+        // Half of one tenant's sample memory is far below half of all tenants'.
+        let per_tenant = Limits::new(16 * SEGMENT_BYTES, 16 * SEGMENT, 4 << 10);
+        config.limits = TenantLimits::new(10 * 16 * SEGMENT_BYTES, 10, per_tenant);
+        let ingester = Ingester::open(config).unwrap();
+        let tasks = || ingester.cut_tasks.load(Ordering::Relaxed);
+        // A large request is being staged into an empty table.
+        let table = ingester.table("a").unwrap();
+        let up = table.register("up", [("job", "api")]).unwrap();
+        let mut appender = table.appender();
+        for i in 0..9 * SEGMENT {
+            appender.append(up, Sample::new(i as i64, 1.0)).unwrap();
+        }
+        assert!(table.is_empty());
+        assert!(table.sample_bytes() >= 8 * SEGMENT_BYTES);
+        let _ = flush_was_requested(&ingester).await;
+
+        assert_eq!(ingester.cut_in_background(false).await.unwrap().parts, 0);
+        assert_eq!(tasks(), 0, "spawned a task for staged samples");
+        assert!(!flush_was_requested(&ingester).await);
+
+        // A committed sample is written, and the staged ones do not wake the loop after it.
+        commit(&ingester, "a", 1_000_000);
+        assert_eq!(ingester.cut_parts().await.unwrap().samples, 1);
+        assert!(
+            !flush_was_requested(&ingester).await,
+            "woken for staged samples"
+        );
+        appender.commit();
+    }
+
+    #[tokio::test]
+    async fn a_new_tenant_whose_series_all_do_not_fit_is_removed() {
+        let dir = TempDir::new("first-batch-no-series");
+        let mut config = IngesterConfig::new(&dir.0);
+        // Too little series memory for any series.
+        config.limits.per_tenant.max_series_bytes = 1;
+        config.limits.max_tenants = 1;
+        let ingester = Ingester::open(config).unwrap();
+        let batch = fixture_batch(&ingester);
+
+        let staged = ingester.commit_chunk_batch("new", &batch).unwrap();
+        assert_eq!(staged.samples, 0);
+        assert!(staged.rejected_series > 0);
+        assert!(
+            ingester.tenants.get("new").is_none(),
+            "left an empty tenant"
+        );
+        // It does not take the only tenant slot.
+        ingester.room("other", false).unwrap();
     }
 
     #[tokio::test]

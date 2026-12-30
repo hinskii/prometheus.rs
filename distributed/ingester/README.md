@@ -42,10 +42,13 @@ Ingester::push_rw2 (RW 2.0 body) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenan
   evicted. Once three quarters of that are used, tenants that use more than an equal share are
   rejected with 429, so that the last quarter stays with smaller tenants. Requests are rejected
   before they are decoded once less than a 32nd of the memory of all tenants, or of the tenant's
-  sample memory, is left. Full memory of all tenants or full local parts (`max_local_bytes`) map
-  to 503, which Remote Write senders must retry; Prometheus retries 429 only with
-  `retry_on_http_429`, which is off by default, so 429 is kept for the limits of one tenant (its
-  sample memory, its share, and `max_tenants`). New series over a tenant's series memory are rejected with 400, while the
+  sample memory, is left. Rejections that pass once cuts or uploads catch up map to 503, which
+  Remote Write senders must retry: full memory of all tenants, full local parts
+  (`max_local_bytes`), and a tenant whose samples wait too long for a part. Prometheus retries
+  429 only with `retry_on_http_429`, which is off by default, so 429 is kept for limits that a
+  tenant's own writes reach: its sample memory, its share, and `max_tenants`, a cap on the tenants
+  of the whole ingester that a cut does not lift, because a tenant's slot frees only once its
+  series are idle. New series over a tenant's series memory are rejected with 400, while the
   request's other series are written and counted: retrying would not help until series go idle,
   and would stall the sender's queue. `TenantLimits::max_tenants` (default 1000) bounds the number
   of tenants. While local parts are full, they are recounted from disk every few seconds, in the
@@ -55,8 +58,9 @@ Ingester::push_rw2 (RW 2.0 body) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenan
   memory, the tenants with the most samples are written early, only as many as it takes to get
   below half; series do not count, because writing parts does not free them. After a cut fails,
   early writes wait for the next tick. While a tenant is being written, its writes do not ask for
-  another early write, and while an early write runs, memory pressure does not ask for another;
-  each asks again when it ends if it is still needed. A request larger than one table maps to 413.
+  another early write; the cut asks when it ends if the tenant still needs one. While an early
+  write or a tick's cut runs, memory pressure does not ask for another; the last one to end asks
+  if pressure asked for a write meanwhile. A request larger than one table maps to 413.
 - Parts are compressed and written on a runtime of their own (`cut_threads`, default a quarter of
   the cores), so that a cut never occupies the threads of the caller.
 - `IngesterConfig::preset` picks how parts are compressed: `compact` (default, Pco for numbers and

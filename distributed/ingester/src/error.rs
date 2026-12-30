@@ -135,11 +135,14 @@ impl Error {
     /// on other 4xx responses, except that a 415 may be retried with another protocol. Prometheus
     /// retries 429 only with `retry_on_http_429`, which is off by default.
     ///
-    /// So limits of the whole ingester return 503: full memory of all tenants, full local parts,
-    /// cuts that fell behind, and shutdown. They pass once cuts or uploads catch up, and the
-    /// sender, or a router, can write elsewhere meanwhile. Limits of one tenant return 429: its
-    /// sample memory, its share of memory, and the number of tenants. Senders that do not retry
-    /// 429 drop those writes, as they do for the rate limits of other Remote Write receivers.
+    /// So rejections that pass once cuts or uploads catch up return 503: full memory of all
+    /// tenants, full local parts, shutdown, and a tenant whose samples wait too long for a part,
+    /// because cuts fail or fall behind. The sender, or a router, can write elsewhere meanwhile.
+    /// Limits that a tenant's own writes reach return 429: its sample memory, its share of memory,
+    /// and [`max_tenants`](prometheus_storage::TenantLimits::max_tenants). That last one caps the
+    /// tenants of the whole ingester, but a cut does not lift it, because a tenant's slot is freed
+    /// only once its series are idle. Senders that do not retry 429 drop those writes, as they do
+    /// for the rate limits of other Remote Write receivers.
     ///
     /// A tenant's series limit returns 400: retrying cannot help until series go idle, and would
     /// stall the sender's whole queue.

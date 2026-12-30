@@ -325,8 +325,9 @@ impl LocalParts {
     /// Deletes a part. Deleting a part that is already gone succeeds.
     ///
     /// Fails with [`Error::UnknownPart`] unless `part` is one that [`list`](Self::list) can return:
-    /// its path must be where its tenant and sequence number put it, and it must not be being
-    /// written. The bytes it frees are taken from the file, not from `part`.
+    /// its path must be where its tenant and sequence number put it, it must not be being
+    /// written, and it and its tenant's entry must be a file and a directory, not symlinks. The
+    /// bytes it frees are taken from the file, not from `part`.
     pub(crate) fn remove(&self, part: &Part) -> Result<()> {
         self.remove_with(part, || {})
     }
@@ -355,6 +356,14 @@ impl LocalParts {
             fn drop(&mut self) {
                 self.0.fetch_sub(1, Ordering::SeqCst);
             }
+        }
+        // Like `next` and `list`, which skip a tenant entry that is not a directory. Through a
+        // symlink, the file to delete would be outside the parts directory and never counted.
+        let tenant_dir = parent_dir(&path);
+        match skip_not_found(fs::symlink_metadata(tenant_dir))? {
+            None => return Ok(()),
+            Some(metadata) if metadata.is_dir() => {}
+            Some(_) => return Err(unknown()),
         }
         self.removing.fetch_add(1, Ordering::SeqCst);
         let removing = Removing(&self.removing);
@@ -821,6 +830,54 @@ mod tests {
         wrong_size.size_bytes = 1_000;
         parts.remove(&wrong_size).unwrap();
         assert_eq!(parts.bytes(), 8);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removes_nothing_through_a_tenant_entry_that_is_not_a_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "prom-ingester-remove-not-dir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let parts = Arc::new(LocalParts::open(&dir).unwrap());
+        // Issues sequence number 0, so that a part with it is not rejected as never issued.
+        let part = parts.next("a").unwrap();
+        fs::write(part.path(), b"part").unwrap();
+        part.added(4);
+        let part_of = |tenant: &str| Part {
+            tenant_id: tenant.to_owned(),
+            seq: 0,
+            path: dir.join(PARTS_DIR).join(tenant).join(part_file_name(0)),
+            size_bytes: 4,
+        };
+
+        // A tenant without a directory has nothing to remove.
+        parts.remove(&part_of("gone")).unwrap();
+        // A file where the tenant's directory would be.
+        fs::write(dir.join(PARTS_DIR).join("file"), b"x").unwrap();
+        assert!(matches!(
+            parts.remove(&part_of("file")),
+            Err(Error::UnknownPart(_))
+        ));
+        #[cfg(unix)]
+        {
+            // A symlink to a directory outside the parts directory, holding a file with the
+            // part's name.
+            let elsewhere = dir.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            let victim = elsewhere.join(part_file_name(0));
+            fs::write(&victim, b"victim").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, dir.join(PARTS_DIR).join("link")).unwrap();
+            assert!(matches!(
+                parts.remove(&part_of("link")),
+                Err(Error::UnknownPart(_))
+            ));
+            assert!(victim.exists());
+        }
+        assert_eq!(parts.bytes(), 4);
+        parts.remove(&part_of("a")).unwrap();
+        assert_eq!(parts.bytes(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
