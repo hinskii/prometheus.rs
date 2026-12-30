@@ -866,8 +866,8 @@ fn append_chunk_batch_partial_stages_the_series_that_fit() {
     let staged = app.append_chunk_batch_partial(&batch).unwrap();
     assert!(staged.rejected_series > 0 && staged.rejected_series < 100);
     assert_eq!(staged.rejected_samples, 2 * staged.rejected_series);
-    assert_eq!(staged.samples + staged.rejected_samples, 200);
-    assert_eq!(app.len(), staged.samples);
+    assert_eq!(staged.accepted_samples + staged.rejected_samples, 200);
+    assert_eq!(app.len(), staged.accepted_samples);
     app.commit();
 
     // Only the series that fit are in the table, each with both of its samples.
@@ -976,7 +976,7 @@ fn append_chunk_batch_partial_keeps_known_series_after_rejected_rows() {
 
         let pods = flushed_pods(&table);
         assert_eq!(pods.len(), batch.num_rows() - staged.rejected_series);
-        assert_eq!(pods.len() * samples, staged.samples, "{case}");
+        assert_eq!(pods.len() * samples, staged.accepted_samples, "{case}");
         let (last, _) = pods.last().unwrap();
         assert_eq!(*last, 90, "{case}: {pods:?}");
         assert!(
@@ -984,7 +984,10 @@ fn append_chunk_batch_partial_keeps_known_series_after_rejected_rows() {
             "{case}: the rows are not contiguous"
         );
         if samples == 600 {
-            assert!(staged.samples > 1024, "{case}: stayed in one segment");
+            assert!(
+                staged.accepted_samples > 1024,
+                "{case}: stayed in one segment"
+            );
         }
         for (row, got) in &pods {
             assert!(*row >= from, "{case}: {row}");
@@ -1005,7 +1008,7 @@ fn append_chunk_batch_partial_stages_nothing_if_every_row_is_rejected() {
         .unwrap();
     assert_eq!(
         (
-            staged.samples,
+            staged.accepted_samples,
             staged.rejected_series,
             staged.rejected_samples
         ),
@@ -1034,7 +1037,7 @@ fn append_chunk_batch_partial_rejects_every_row_of_a_series_that_does_not_fit() 
     // Both rows of 99 count, and both of 0 are staged.
     assert_eq!(staged.rejected_series, 102 - (accepted + 1), "{staged:?}");
     assert_eq!(staged.rejected_samples, 2 * staged.rejected_series);
-    assert_eq!(staged.samples, 2 * (accepted + 1));
+    assert_eq!(staged.accepted_samples, 2 * (accepted + 1));
     assert!(pods.iter().all(|(row, _)| *row != 99), "{pods:?}");
     // The two rows of 0 have the same samples, which are deduplicated into one row.
     assert_eq!(pods[0], (0, pod_samples(0, 2)));
@@ -1049,12 +1052,12 @@ fn append_chunk_batch_partial_frees_the_segments_of_rejected_rows_at_once() {
     let table = MemTable::new(cfg, limits);
     let mut app = table.appender();
     let staged = app.append_chunk_batch_partial(&batch).unwrap();
-    assert!(staged.samples < SEGMENT_LEN, "{staged:?}");
+    assert!(staged.accepted_samples < SEGMENT_LEN, "{staged:?}");
     // Before the commit, only the segment that holds the staged samples is left.
     assert_eq!(table.sample_bytes(), SEGMENT_BYTES);
     app.commit();
     let pods = flushed_pods(&table);
-    assert_eq!(pods.len() * 50, staged.samples);
+    assert_eq!(pods.len() * 50, staged.accepted_samples);
     assert_eq!(table.sample_bytes(), 0);
 }
 

@@ -700,7 +700,7 @@ impl Inner {
 #[non_exhaustive]
 pub struct PartialAppend {
     /// Samples staged.
-    pub samples: usize,
+    pub accepted_samples: usize,
     /// Rows left out because their series did not fit in [`Limits::max_series_bytes`]. A series
     /// that appears in several rows counts once for each.
     pub rejected_series: usize,
@@ -810,7 +810,7 @@ impl Appender<'_> {
     /// room for all samples, but stay registered if a later registration fails.
     pub fn append_chunk_batch(&mut self, batch: &RecordBatch) -> Result<usize> {
         self.stage_chunk_batch(batch, |_| false)
-            .map(|staged| staged.samples)
+            .map(|staged| staged.accepted_samples)
     }
 
     /// Like [`append_chunk_batch`](Self::append_chunk_batch), but leaves out the rows whose new
@@ -866,7 +866,7 @@ impl Appender<'_> {
             }
         }
         Ok(PartialAppend {
-            samples: resolved.timestamps.len() - resolved.skipped_samples,
+            accepted_samples: resolved.timestamps.len() - resolved.skipped_samples,
             rejected_series: resolved.skipped_series,
             rejected_samples: resolved.skipped_samples,
         })

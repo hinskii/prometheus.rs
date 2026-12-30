@@ -430,220 +430,269 @@ impl Decompressor {
 
         self.buf.clear();
         match encoding {
-            Compression::Snappy => {
-                if compressed.is_empty() {
-                    return Err(IngestError::Decompress("empty snappy payload".to_owned()));
-                }
-                let decoded_len = snap::raw::decompress_len(compressed)
-                    .map_err(|e| IngestError::Decompress(format!("invalid snappy header: {e}")))?;
-                // Reject impossible expansion ratios before allocating so a tiny forged varint
-                // header cannot force a multi-MiB resize and zero-fill.
-                if decoded_len > compressed.len().saturating_mul(MAX_SNAPPY_EXPANSION_RATIO) {
-                    return Err(IngestError::Decompress(format!(
-                        "snappy header declares {decoded_len} bytes from {} compressed bytes",
-                        compressed.len()
-                    )));
-                }
-                if decoded_len > max_decoded_bytes {
-                    return Err(IngestError::PayloadTooLarge {
-                        limit: max_decoded_bytes,
-                    });
-                }
-                self.buf.resize(decoded_len, 0);
-                let actual = self
-                    .snap
-                    .decompress(compressed, &mut self.buf)
-                    .map_err(|e| IngestError::Decompress(format!("snappy decode: {e}")))?;
-                self.buf.truncate(actual);
-            }
+            Compression::Snappy => self.decompress_snappy(compressed, max_decoded_bytes),
             Compression::Zstd => {
-                if compressed.is_empty() {
-                    return Err(IngestError::Decompress("empty zstd payload".to_owned()));
+                self.decompress_zstd(compressed, max_decoded_bytes, max_zstd_window_bytes)
+            }
+        }
+    }
+
+    /// Decodes a Snappy block into `self.buf`, checking its declared length before allocating.
+    fn decompress_snappy(
+        &mut self,
+        compressed: &[u8],
+        max_decoded_bytes: usize,
+    ) -> Result<(), IngestError> {
+        if compressed.is_empty() {
+            return Err(IngestError::Decompress("empty snappy payload".to_owned()));
+        }
+        let decoded_len = snap::raw::decompress_len(compressed)
+            .map_err(|e| IngestError::Decompress(format!("invalid snappy header: {e}")))?;
+        // Reject impossible expansion ratios before allocating so a tiny forged varint
+        // header cannot force a multi-MiB resize and zero-fill.
+        if decoded_len > compressed.len().saturating_mul(MAX_SNAPPY_EXPANSION_RATIO) {
+            return Err(IngestError::Decompress(format!(
+                "snappy header declares {decoded_len} bytes from {} compressed bytes",
+                compressed.len()
+            )));
+        }
+        if decoded_len > max_decoded_bytes {
+            return Err(IngestError::PayloadTooLarge {
+                limit: max_decoded_bytes,
+            });
+        }
+        self.buf.resize(decoded_len, 0);
+        let actual = self
+            .snap
+            .decompress(compressed, &mut self.buf)
+            .map_err(|e| IngestError::Decompress(format!("snappy decode: {e}")))?;
+        self.buf.truncate(actual);
+        Ok(())
+    }
+
+    /// Decodes a Zstd stream of one or more frames into `self.buf`, skipping skippable frames.
+    fn decompress_zstd(
+        &mut self,
+        compressed: &[u8],
+        max_decoded_bytes: usize,
+        max_zstd_window_bytes: u64,
+    ) -> Result<(), IngestError> {
+        if compressed.is_empty() {
+            return Err(IngestError::Decompress("empty zstd payload".to_owned()));
+        }
+        self.zstd.set_max_window_size(max_zstd_window_bytes);
+        let mut cursor = compressed;
+        // Support both single-frame and concatenated multi-frame zstd streams.
+        while !cursor.is_empty() {
+            match peek_zstd_frame_header(cursor)? {
+                ZstdFrameStart::Skippable { total_len } => {
+                    // Per RFC 8878 §3.1.2, decoders must skip skippable frames.
+                    cursor = &cursor[total_len..];
                 }
-                self.zstd.set_max_window_size(max_zstd_window_bytes);
-                let mut cursor = compressed;
-                // Support both single-frame and concatenated multi-frame zstd streams.
-                while !cursor.is_empty() {
-                    let (frame_window_size, declared_fcs) = match peek_zstd_frame_header(cursor)? {
-                        ZstdFrameStart::Skippable { total_len } => {
-                            // Per RFC 8878 §3.1.2, decoders must skip skippable frames.
-                            cursor = &cursor[total_len..];
-                            continue;
-                        }
-                        ZstdFrameStart::Data {
-                            window_size,
-                            fcs,
-                            dict_id,
-                            reserved_bit,
-                        } => {
-                            if reserved_bit {
-                                return Err(IngestError::Decompress(
-                                    "zstd header: reserved bit set".to_owned(),
-                                ));
-                            }
-                            if dict_id != 0 {
-                                return Err(IngestError::Decompress(format!(
-                                    "zstd header: unsupported dictionary id {dict_id}"
-                                )));
-                            }
-                            if window_size > max_zstd_window_bytes {
-                                return Err(IngestError::Decompress(format!(
-                                    "zstd header: window size {window_size} exceeds limit {max_zstd_window_bytes}"
-                                )));
-                            }
-                            (window_size, fcs)
-                        }
-                    };
-
-                    let remaining_bytes = max_decoded_bytes.saturating_sub(self.buf.len());
-                    // Reject frames whose declared Frame_Content_Size exceeds the remaining
-                    // budget before initializing ruzstd or allocating a window RingBuffer.
-                    if let Some(declared_size) = declared_fcs
-                        && declared_size > remaining_bytes as u64
-                    {
-                        return Err(IngestError::PayloadTooLarge {
-                            limit: max_decoded_bytes,
-                        });
-                    }
-
-                    let window_usize = usize::try_from(frame_window_size).unwrap_or(usize::MAX);
-                    // `can_collect()` reports nothing until `ruzstd` buffers more than the window,
-                    // so a window above the budget would let a frame of compressed blocks buffer
-                    // up to the window before the checks below see it. Decode such a frame in one
-                    // go instead, stopping once it is over the budget.
-                    let bounded = window_usize > remaining_bytes;
-
-                    // ruzstd's FrameDecoderState::reset eagerly reserves the full window_size on
-                    // reused decoders, whereas FrameDecoder::new grows lazily on actual bytes.
-                    // Reset before init for windows above MAX_RETAINED_BUF_BYTES to avoid 8 MiB
-                    // amplification on small payloads and ensure trim_buffers drops it afterwards.
-                    // Also reset when the window is above the budget, so a reused decoder does not
-                    // reserve a window that the frame may not fill.
-                    if frame_window_size > MAX_RETAINED_BUF_BYTES as u64 || bounded {
-                        self.zstd = FrameDecoder::new();
-                        self.zstd.set_max_window_size(max_zstd_window_bytes);
-                        self.zstd_oversized |= frame_window_size > MAX_RETAINED_BUF_BYTES as u64;
-                    }
-                    self.zstd
-                        .init(&mut cursor)
-                        .map_err(|e| IngestError::Decompress(format!("zstd header: {e}")))?;
-
-                    if let Some(declared_size) = declared_fcs
-                        && declared_size > 0
-                    {
-                        // Cap speculative reserve so a tiny forged FCS cannot preallocate 32 MiB
-                        // before block decoding detects truncation.
-                        let reserve = (declared_size as usize)
-                            .min(cursor.len().saturating_mul(16))
-                            .min(remaining_bytes);
-                        self.buf.reserve(reserve);
-                    }
-
-                    // Decode block by block and drain directly via `collect_to_writer` to avoid
-                    // `Read::read_to_end` zero-filling spare capacity while still bounding memory.
-                    let frame_start = self.buf.len();
-                    let mut known_decoded_in_frame = 0usize;
-                    loop {
-                        let avail = self.zstd.can_collect();
-                        if avail > 0 {
-                            let finished = self.zstd.is_finished();
-                            // While decoding, `can_collect()` withholds `window_size` bytes still
-                            // buffered in `ruzstd`, so include them in the decoded-byte check.
-                            let total_decoded = if finished {
-                                self.buf.len().saturating_add(avail)
-                            } else {
-                                self.buf
-                                    .len()
-                                    .saturating_add(avail)
-                                    .saturating_add(window_usize)
-                            };
-                            if total_decoded > max_decoded_bytes {
-                                return Err(IngestError::PayloadTooLarge {
-                                    limit: max_decoded_bytes,
-                                });
-                            }
-                            self.zstd.collect_to_writer(&mut self.buf).map_err(|e| {
-                                IngestError::Decompress(format!("zstd decode: {e}"))
-                            })?;
-                            known_decoded_in_frame =
-                                known_decoded_in_frame.max(self.buf.len() - frame_start);
-                        }
-                        if self.zstd.is_finished() {
-                            break;
-                        }
-                        // Peek the 3-byte Zstd block header (RFC 8878 §3.1.1.2) so Raw/RLE blocks
-                        // cannot expand past `max_decoded_bytes` while hidden inside a larger window.
-                        if let Some((hdr, _)) = cursor.split_first_chunk::<3>() {
-                            let bh = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], 0]);
-                            let block_type = (bh >> 1) & 0x03;
-                            if block_type == 0 || block_type == 1 {
-                                let block_size = (bh >> 3) as usize;
-                                known_decoded_in_frame =
-                                    known_decoded_in_frame.saturating_add(block_size);
-                                if frame_start.saturating_add(known_decoded_in_frame)
-                                    > max_decoded_bytes
-                                {
-                                    return Err(IngestError::PayloadTooLarge {
-                                        limit: max_decoded_bytes,
-                                    });
-                                }
-                            }
-                        }
-                        if bounded {
-                            // Stops after the block that takes the frame past `remaining_bytes`,
-                            // so `ruzstd` buffers at most one block more than the budget. That is
-                            // up to 128 KiB for Raw and RLE blocks, but `ruzstd` 0.9 does not cap a
-                            // compressed block without sequences, whose literals alone can decode
-                            // to about 1 MiB: with its literals buffer, one such block can take
-                            // about 2.25 MiB before this stops.
-                            let finished = self
-                                .zstd
-                                .decode_blocks(
-                                    &mut cursor,
-                                    BlockDecodingStrategy::UptoBytes(
-                                        remaining_bytes.saturating_add(1),
-                                    ),
-                                )
-                                .map_err(|e| {
-                                    IngestError::Decompress(format!("zstd decode: {e}"))
-                                })?;
-                            if !finished {
-                                return Err(IngestError::PayloadTooLarge {
-                                    limit: max_decoded_bytes,
-                                });
-                            }
-                            continue;
-                        }
-                        self.zstd
-                            .decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBlocks(1))
-                            .map_err(|e| IngestError::Decompress(format!("zstd decode: {e}")))?;
-                    }
-
-                    // Per RFC 8878 §3.1.1.1.4, reject frames whose actual decoded byte count
-                    // disagrees with a declared Frame_Content_Size (ruzstd does not verify this).
-                    if let Some(expected_fcs) = declared_fcs {
-                        let actual = (self.buf.len() - frame_start) as u64;
-                        if actual != expected_fcs {
-                            return Err(IngestError::Decompress(format!(
-                                "zstd frame content size mismatch: decoded {actual} bytes, header declared {expected_fcs}"
-                            )));
-                        }
-                    }
-
-                    // ruzstd records and hashes the optional 4-byte content checksum but never
-                    // compares them, so verify integrity explicitly after draining the frame.
-                    if let Some(expected) = self.zstd.get_checksum_from_data()
-                        && self.zstd.get_calculated_checksum() != Some(expected)
-                    {
-                        return Err(IngestError::Decompress(
-                            "zstd content checksum mismatch".to_owned(),
-                        ));
-                    }
+                ZstdFrameStart::Data {
+                    window_size,
+                    fcs,
+                    dict_id,
+                    reserved_bit,
+                } => {
+                    check_zstd_data_frame(
+                        window_size,
+                        dict_id,
+                        reserved_bit,
+                        max_zstd_window_bytes,
+                    )?;
+                    self.decode_zstd_frame(
+                        &mut cursor,
+                        window_size,
+                        fcs,
+                        max_decoded_bytes,
+                        max_zstd_window_bytes,
+                    )?;
                 }
             }
         }
         Ok(())
     }
+
+    /// Decodes the data frame at the start of `cursor` into `self.buf`, advancing `cursor` past it.
+    ///
+    /// `frame_window_size` and `declared_fcs` come from [`peek_zstd_frame_header`], and the frame
+    /// must have passed [`check_zstd_data_frame`].
+    fn decode_zstd_frame(
+        &mut self,
+        cursor: &mut &[u8],
+        frame_window_size: u64,
+        declared_fcs: Option<u64>,
+        max_decoded_bytes: usize,
+        max_zstd_window_bytes: u64,
+    ) -> Result<(), IngestError> {
+        let remaining_bytes = max_decoded_bytes.saturating_sub(self.buf.len());
+        // Reject frames whose declared Frame_Content_Size exceeds the remaining
+        // budget before initializing ruzstd or allocating a window RingBuffer.
+        if let Some(declared_size) = declared_fcs
+            && declared_size > remaining_bytes as u64
+        {
+            return Err(IngestError::PayloadTooLarge {
+                limit: max_decoded_bytes,
+            });
+        }
+
+        let window_usize = usize::try_from(frame_window_size).unwrap_or(usize::MAX);
+        // `can_collect()` reports nothing until `ruzstd` buffers more than the window,
+        // so a window above the budget would let a frame of compressed blocks buffer
+        // up to the window before the checks below see it. Decode such a frame in one
+        // go instead, stopping once it is over the budget.
+        let bounded = window_usize > remaining_bytes;
+
+        // ruzstd's FrameDecoderState::reset eagerly reserves the full window_size on
+        // reused decoders, whereas FrameDecoder::new grows lazily on actual bytes.
+        // Reset before init for windows above MAX_RETAINED_BUF_BYTES to avoid 8 MiB
+        // amplification on small payloads and ensure trim_buffers drops it afterwards.
+        // Also reset when the window is above the budget, so a reused decoder does not
+        // reserve a window that the frame may not fill.
+        if frame_window_size > MAX_RETAINED_BUF_BYTES as u64 || bounded {
+            self.zstd = FrameDecoder::new();
+            self.zstd.set_max_window_size(max_zstd_window_bytes);
+            self.zstd_oversized |= frame_window_size > MAX_RETAINED_BUF_BYTES as u64;
+        }
+        self.zstd
+            .init(&mut *cursor)
+            .map_err(|e| IngestError::Decompress(format!("zstd header: {e}")))?;
+
+        if let Some(declared_size) = declared_fcs
+            && declared_size > 0
+        {
+            // Cap speculative reserve so a tiny forged FCS cannot preallocate 32 MiB
+            // before block decoding detects truncation.
+            let reserve = (declared_size as usize)
+                .min(cursor.len().saturating_mul(16))
+                .min(remaining_bytes);
+            self.buf.reserve(reserve);
+        }
+
+        // Decode block by block and drain directly via `collect_to_writer` to avoid
+        // `Read::read_to_end` zero-filling spare capacity while still bounding memory.
+        let frame_start = self.buf.len();
+        let mut known_decoded_in_frame = 0usize;
+        loop {
+            let avail = self.zstd.can_collect();
+            if avail > 0 {
+                let finished = self.zstd.is_finished();
+                // While decoding, `can_collect()` withholds `window_size` bytes still
+                // buffered in `ruzstd`, so include them in the decoded-byte check.
+                let total_decoded = if finished {
+                    self.buf.len().saturating_add(avail)
+                } else {
+                    self.buf
+                        .len()
+                        .saturating_add(avail)
+                        .saturating_add(window_usize)
+                };
+                if total_decoded > max_decoded_bytes {
+                    return Err(IngestError::PayloadTooLarge {
+                        limit: max_decoded_bytes,
+                    });
+                }
+                self.zstd
+                    .collect_to_writer(&mut self.buf)
+                    .map_err(|e| IngestError::Decompress(format!("zstd decode: {e}")))?;
+                known_decoded_in_frame = known_decoded_in_frame.max(self.buf.len() - frame_start);
+            }
+            if self.zstd.is_finished() {
+                break;
+            }
+            // Raw/RLE blocks cannot expand past `max_decoded_bytes` while hidden inside a
+            // larger window.
+            if let Some(block_size) = peek_zstd_raw_or_rle_block_size(cursor) {
+                known_decoded_in_frame = known_decoded_in_frame.saturating_add(block_size);
+                if frame_start.saturating_add(known_decoded_in_frame) > max_decoded_bytes {
+                    return Err(IngestError::PayloadTooLarge {
+                        limit: max_decoded_bytes,
+                    });
+                }
+            }
+            if bounded {
+                // Stops after the block that takes the frame past `remaining_bytes`,
+                // so `ruzstd` buffers at most one block more than the budget. That is
+                // up to 128 KiB for Raw and RLE blocks, but `ruzstd` 0.9 does not cap a
+                // compressed block without sequences, whose literals alone can decode
+                // to about 1 MiB: with its literals buffer, one such block can take
+                // about 2.25 MiB before this stops.
+                let finished = self
+                    .zstd
+                    .decode_blocks(
+                        &mut *cursor,
+                        BlockDecodingStrategy::UptoBytes(remaining_bytes.saturating_add(1)),
+                    )
+                    .map_err(|e| IngestError::Decompress(format!("zstd decode: {e}")))?;
+                if !finished {
+                    return Err(IngestError::PayloadTooLarge {
+                        limit: max_decoded_bytes,
+                    });
+                }
+                continue;
+            }
+            self.zstd
+                .decode_blocks(&mut *cursor, BlockDecodingStrategy::UptoBlocks(1))
+                .map_err(|e| IngestError::Decompress(format!("zstd decode: {e}")))?;
+        }
+
+        // Per RFC 8878 §3.1.1.1.4, reject frames whose actual decoded byte count
+        // disagrees with a declared Frame_Content_Size (ruzstd does not verify this).
+        if let Some(expected_fcs) = declared_fcs {
+            let actual = (self.buf.len() - frame_start) as u64;
+            if actual != expected_fcs {
+                return Err(IngestError::Decompress(format!(
+                    "zstd frame content size mismatch: decoded {actual} bytes, header declared {expected_fcs}"
+                )));
+            }
+        }
+
+        // ruzstd records and hashes the optional 4-byte content checksum but never
+        // compares them, so verify integrity explicitly after draining the frame.
+        if let Some(expected) = self.zstd.get_checksum_from_data()
+            && self.zstd.get_calculated_checksum() != Some(expected)
+        {
+            return Err(IngestError::Decompress(
+                "zstd content checksum mismatch".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Rejects a Zstd data frame header that this decoder does not accept, before `ruzstd` sees it.
+fn check_zstd_data_frame(
+    window_size: u64,
+    dict_id: u32,
+    reserved_bit: bool,
+    max_zstd_window_bytes: u64,
+) -> Result<(), IngestError> {
+    if reserved_bit {
+        return Err(IngestError::Decompress(
+            "zstd header: reserved bit set".to_owned(),
+        ));
+    }
+    if dict_id != 0 {
+        return Err(IngestError::Decompress(format!(
+            "zstd header: unsupported dictionary id {dict_id}"
+        )));
+    }
+    if window_size > max_zstd_window_bytes {
+        return Err(IngestError::Decompress(format!(
+            "zstd header: window size {window_size} exceeds limit {max_zstd_window_bytes}"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the decoded size of the Zstd block at the start of `cursor` if it is a Raw or RLE
+/// block, read from its 3-byte header (RFC 8878 §3.1.1.2).
+fn peek_zstd_raw_or_rle_block_size(cursor: &[u8]) -> Option<usize> {
+    let (hdr, _) = cursor.split_first_chunk::<3>()?;
+    let bh = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], 0]);
+    let block_type = (bh >> 1) & 0x03;
+    (block_type == 0 || block_type == 1).then_some((bh >> 3) as usize)
 }
 
 #[cfg(test)]
