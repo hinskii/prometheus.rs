@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use prometheus_ingest::Rw2Config;
+use prometheus_ingest::admission::RequestLimits;
 use prometheus_storage::{Limits, TenantLimits};
 use prometheus_vortex::CompressionPreset;
 
@@ -152,7 +153,7 @@ const DEFAULT_TABLE_SAMPLES: usize = 4 << 20;
 const MIN_TABLE_SAMPLES: usize = 1024;
 /// Memory one pooled decoder keeps between requests, which
 /// [`IngesterConfig::max_request_bytes`] includes.
-pub const DECODER_RETAINED_BYTES: usize = crate::admission::DECODER_RETAINED_BYTES;
+pub const DECODER_RETAINED_BYTES: usize = prometheus_ingest::admission::DECODER_RETAINED_BYTES;
 /// Memory kept for building one part per sample of its table: 16 bytes of timestamp and value in
 /// the built batch, and as much again for sorting and for vortex's compression buffers. Up to
 /// [`IngesterConfig::max_concurrent_cuts`] parts are written at a time.
@@ -280,8 +281,19 @@ impl IngesterConfig {
 
     /// Memory of the decoders kept between requests, one per decode slot.
     pub(crate) fn pooled_decoder_bytes(&self) -> usize {
-        self.max_concurrent_decodes
-            .saturating_mul(DECODER_RETAINED_BYTES)
+        self.request_limits().pooled_decoder_bytes()
+    }
+
+    /// Returns the limits of the [`RequestBudget`](prometheus_ingest::admission::RequestBudget) of
+    /// write requests, see [`Ingester::requests`](crate::Ingester::requests).
+    #[must_use]
+    pub fn request_limits(&self) -> RequestLimits {
+        RequestLimits {
+            max_bytes: self.max_request_bytes,
+            max_tenant_bytes: self.max_tenant_request_bytes,
+            decode_slots: self.max_concurrent_decodes,
+            queue_timeout: self.queue_timeout,
+        }
     }
 
     /// Checks the configuration for values the ingester cannot run with.

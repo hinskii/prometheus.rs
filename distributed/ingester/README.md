@@ -4,11 +4,18 @@ WAL-less ingester (`prom-ingester`) for Distributed Prometheus.rs (#23, part of 
 `prometheus-distributed ingest` from [`distributed/cli`](../cli).
 
 ```text
-POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / MemTable
-                                                            │ every --ingester.part-interval
-                                                            ▼
-                                  <storage.path>/parts/<tenant_id>/<seq>.vortex
+POST /api/v1/write (RW 2.0) ─▶ prom-router HTTP ─▶ Router ─▶ LocalForwarder ─▶ Tenants / MemTable
+                              (admission, decode)  (1 shard)  (push_chunk_batch)   │ every
+                                                                                  │ --ingester.part-interval
+                                                                                  ▼
+                                                <storage.path>/parts/<tenant_id>/<seq>.vortex
 ```
+
+`ingest` has no Remote Write receiver of its own: it serves the `prom-router` HTTP endpoints
+(`prometheus_router::http_router`) in the same process, with the ingester as the router's only
+shard (`LocalForwarder`, behind this crate's `router` feature). `route` and `ingest` therefore
+admit, decode, and answer Remote Write 2.0 the same way, and batches reach the ingester without a
+network hop or Arrow Flight encoding.
 
 - Remote Write 2.0 bodies are decoded straight into `chunk_hot_variant_v1` Arrow batches and
   committed to one in-memory `MemTable` per tenant (`X-Scope-OrgID`, default `anonymous`).
@@ -71,10 +78,10 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
      with `Accept`, an unsupported `Content-Encoding` 415 with `Accept-Encoding`, including values
      that are not visible ASCII. A missing `Content-Encoding` means snappy. Once both are accepted,
      every response carries the `X-Prometheus-Remote-Write-*-Written` headers, zero if nothing was
-     written. Then the other headers are checked: a repeated or malformed `X-Scope-OrgID` or a
-     malformed `Content-Length` returns 400, and a starting or shutting-down ingester, full
-     memory of all tenants, or full local parts 503, all before the body is read. `X-Scope-OrgID` names the tenant, as
-     for `prom-router`.
+     written. Then the other headers are checked: a repeated, malformed, or invalid
+     `X-Scope-OrgID` or a malformed `Content-Length` returns 400, and a shutting-down router, a
+     closed ingester, full memory of all tenants, or full local parts 503, all before the body is
+     read.
   2. The request reserves its body from the request memory as it arrives, in steps of up to
      64KiB, up to its `Content-Length`, the 32MiB body limit, and what one tenant may hold, so a
      client that trickles its body holds only what it sent. The body is then copied into one
@@ -92,9 +99,10 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
      size larger than the room returns 413 at once. Without a declared size, a zstd request
      reserves at most half of the room for its decompressed bytes and the decoded batch, plus up to
      1MiB of expanded labels. Widening a limit keeps the decoded batch within half of the room
-     too. Then it takes a decode
-     slot: there is one per core, but the pooled decoders, 4MiB each, take at most a quarter of
-     the request memory, so 16 slots with the default 1GiB of memory.
+     too. Then it takes a decode slot, and is decoded on a blocking thread: there is one slot per
+     core, but the pooled decoders, 4MiB each, take at most a quarter of the request memory, so 16
+     slots with the default 1GiB of memory. The decoded batch is committed on another blocking
+     thread, holding its memory until it is committed, even if the client went away.
      The decoder rejects requests whose decompressed bytes or expanded labels outgrow what was
      reserved, and they are decoded again with four times as much reserved, after returning what
      they held beyond their body, at most eight times in all.
@@ -122,9 +130,10 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   and write the samples in memory, plus 2s for retries. The ingester logs how many bytes the last
   cut starts with; time a shutdown under load to size the grace period, and raise it for slow disks,
   more memory, or many tenants.
-- `Ingester::push_rw2` does not bound the memory of requests: the HTTP handler enforces
-  `max_request_bytes`, `max_tenant_request_bytes`, and `max_concurrent_decodes`, and library callers
-  must enforce them themselves.
+- `Ingester::push_rw2` and `Ingester::push_chunk_batch` do not bound the memory of requests: the
+  `prom-router` HTTP handler takes it from `Ingester::requests`, the budget of
+  `max_request_bytes`, `max_tenant_request_bytes`, and `max_concurrent_decodes`, and other library
+  callers must do the same.
 - The ingester never serves queries.
 
 ## Not done yet

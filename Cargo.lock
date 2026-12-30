@@ -3210,6 +3210,7 @@ dependencies = [
  "parquet-variant",
  "parquet-variant-compute",
  "prometheus-ingest",
+ "prometheus-router",
  "prometheus-schema",
  "prometheus-storage",
  "prometheus-vortex",

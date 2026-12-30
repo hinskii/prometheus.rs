@@ -15,30 +15,36 @@
 //! many are decoded at once.
 //!
 //! A request first reserves its compressed size, as its body arrives, and then the memory that
-//! decoding it is expected to use, before it is decoded. Both come out of one byte budget,
-//! [`IngesterConfig::max_request_bytes`], of which one tenant may hold at most
-//! [`IngesterConfig::max_tenant_request_bytes`]. A request that cannot get its bytes, within the
-//! budget and within its tenant's share, or a decode slot within
-//! [`IngesterConfig::queue_timeout`] is rejected, so that a burst or a few slow clients make other
-//! requests fail fast instead of piling up: with 503 when the budget or the decode slots are taken,
-//! limits of the whole ingester that senders retry, and with 429 when its tenant's share is.
+//! decoding it is expected to use, before it is decoded. Both come out of one [`RequestBudget`],
+//! of [`RequestLimits::max_bytes`], of which one tenant may hold at most
+//! [`RequestLimits::max_tenant_bytes`]. A request that cannot get its bytes, within the budget and
+//! within its tenant's share, or a decode slot within [`RequestLimits::queue_timeout`] is
+//! rejected, so that a burst or a few slow clients make other requests fail fast instead of piling
+//! up: with 503 when the budget or the decode slots are taken, limits of the whole server that
+//! senders retry, and with 429 when its tenant's share is, see [`AdmissionError`].
+//!
+//! [`DecodeReservation`] estimates what decoding one Remote Write 2.0 request takes, and grows the
+//! estimate when the decoder hits it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use prometheus_ingest::{
+use thiserror::Error;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+use crate::{
     Compression, DecodeLimit, DecodeLimits, IngestError, Rw2Config, decoded_len_hint,
     zstd_content_len_hint,
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-use crate::{Error, IngesterConfig, Result};
+/// Convenience result alias for [`AdmissionError`].
+type Result<T> = std::result::Result<T, AdmissionError>;
 
 /// Memory an idle pooled decoder keeps between requests, rounded up. Decoders trim their scratch
 /// buffers after each request to about 1 MiB of decompressed bytes, a zstd window of at most
 /// 1 MiB, and a few hundred KiB of symbols, series spans, and samples.
-pub(crate) const DECODER_RETAINED_BYTES: usize = 4 << 20;
+pub const DECODER_RETAINED_BYTES: usize = 4 << 20;
 
 /// Bytes a request is expected to use per decompressed byte on top of the decompressed bytes
 /// themselves: samples staged by the decoder and the decoded batch, both 16 bytes per sample. A
@@ -66,25 +72,149 @@ const ZSTD_EXPANSION: usize = 16;
 
 /// How much a limit of a [`DecodeReservation`] grows each time a request hits it. Each step decodes
 /// the request again. Labels reach the default [`Rw2Config::max_expanded_label_bytes`] from
-/// [`MIN_LABEL_BYTES`] in four steps, and zstd decompressed bytes reach the default
+/// the least 1 MiB in four steps, and zstd decompressed bytes reach the default
 /// [`Rw2Config::max_decoded_bytes`] from their estimate in up to six, but the two limits grow
 /// independently, so [`MAX_DECODES`] bounds the total.
-const WIDEN_FACTOR: usize = 4;
+pub const WIDEN_FACTOR: usize = 4;
 
 /// Most times one request is decoded, so that a request that keeps hitting its limits cannot hold
 /// a decode slot for long. A request that hits a limit on its last decode fails with 413.
-const MAX_DECODES: usize = 8;
+pub const MAX_DECODES: usize = 8;
 
-/// The memory budget and decode slots of write requests. Shared by all requests of an
-/// [`Ingester`](crate::Ingester).
+/// Default [`RequestLimits::max_bytes`]: a quarter of the default 1 GiB of an ingester.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 256 << 20;
+
+/// Default [`RequestLimits::queue_timeout`].
+pub const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The limits of a [`RequestBudget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestLimits {
+    /// Memory of all requests being read and decoded, including the pooled decoders,
+    /// [`DECODER_RETAINED_BYTES`] for each of the [`decode_slots`](Self::decode_slots).
+    pub max_bytes: usize,
+    /// Part of [`max_bytes`](Self::max_bytes) that the requests of one tenant may hold, so that a
+    /// few slow clients of one tenant cannot take all of it. Capped at `max_bytes` less the pooled
+    /// decoders.
+    pub max_tenant_bytes: usize,
+    /// Requests decoded at once, and decoders kept between requests.
+    pub decode_slots: usize,
+    /// Longest time a request waits for memory or a decode slot.
+    pub queue_timeout: Duration,
+}
+
+impl Default for RequestLimits {
+    /// [`DEFAULT_MAX_REQUEST_BYTES`], see [`with_max_bytes`](Self::with_max_bytes).
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_REQUEST_BYTES)
+    }
+}
+
+impl RequestLimits {
+    /// Limits of `max_bytes` of memory: half of it for one tenant, one decode slot per core but
+    /// pooled decoders in at most a quarter of the memory, and [`DEFAULT_QUEUE_TIMEOUT`].
+    #[must_use]
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        let decode_slots = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(max_bytes / 4 / DECODER_RETAINED_BYTES)
+            .max(1);
+        Self {
+            max_bytes,
+            max_tenant_bytes: max_bytes / 2,
+            decode_slots,
+            queue_timeout: DEFAULT_QUEUE_TIMEOUT,
+        }
+    }
+
+    /// Memory of the decoders kept between requests, one per decode slot.
+    #[must_use]
+    pub fn pooled_decoder_bytes(&self) -> usize {
+        self.decode_slots.saturating_mul(DECODER_RETAINED_BYTES)
+    }
+}
+
+/// A request that a [`RequestBudget`] did not admit.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AdmissionError {
+    /// Requests hold all of [`RequestLimits::max_bytes`], and none was freed within
+    /// [`RequestLimits::queue_timeout`].
+    #[error("write requests use all of the {limit} bytes of request memory, retry later")]
+    MemoryFull {
+        /// Bytes of request memory, without the pooled decoders.
+        limit: usize,
+    },
+    /// The requests of one tenant hold all of [`RequestLimits::max_tenant_bytes`].
+    #[error(
+        "write requests of tenant {tenant_id:?} use all of its {limit} bytes of request memory, \
+         retry later"
+    )]
+    TenantMemoryFull {
+        /// The tenant.
+        tenant_id: String,
+        /// Bytes of request memory one tenant may hold.
+        limit: usize,
+    },
+    /// All [`RequestLimits::decode_slots`] stayed busy for [`RequestLimits::queue_timeout`].
+    #[error("all decoders are busy, retry later")]
+    DecodersBusy,
+    /// One request needs more memory than a tenant may hold, so it can never be admitted.
+    #[error(
+        "the request needs {bytes} bytes of request memory, more than the {limit} bytes one tenant may hold"
+    )]
+    TooLarge {
+        /// Bytes the request needs.
+        bytes: usize,
+        /// Bytes of request memory one tenant may hold.
+        limit: usize,
+    },
+}
+
+impl AdmissionError {
+    /// Maps the error to the HTTP status code of a Remote Write response: 503 for the limits of
+    /// the whole server, which senders retry, 429 for the share of one tenant, which Prometheus
+    /// retries only with `retry_on_http_429`, and 413 for a request that can never fit.
+    #[must_use]
+    pub fn http_status_code(&self) -> u16 {
+        match self {
+            Self::MemoryFull { .. } | Self::DecodersBusy => 503,
+            Self::TenantMemoryFull { .. } => 429,
+            Self::TooLarge { .. } => 413,
+        }
+    }
+}
+
+impl From<AdmissionError> for IngestError {
+    /// Keeps the status: [`Unavailable`](IngestError::Unavailable) for 503,
+    /// [`RateLimited`](IngestError::RateLimited) for 429, and
+    /// [`PayloadTooLarge`](IngestError::PayloadTooLarge) for 413.
+    fn from(e: AdmissionError) -> Self {
+        match e {
+            AdmissionError::MemoryFull { .. } | AdmissionError::DecodersBusy => {
+                Self::Unavailable(e.to_string())
+            }
+            AdmissionError::TenantMemoryFull { .. } => Self::RateLimited(e.to_string()),
+            AdmissionError::TooLarge { limit, .. } => Self::PayloadTooLarge { limit },
+        }
+    }
+}
+
+/// A slot to decode one request, see [`RequestBudget::decode_slot`]. Dropping it frees the slot.
+#[derive(Debug)]
+pub struct DecodeSlot {
+    _permit: OwnedSemaphorePermit,
+}
+
+/// The memory budget and decode slots of write requests, shared by all requests of a server.
 ///
 /// Memory is not handed out in order of arrival: a request takes it as soon as its bytes fit, so
 /// that a large request that waits never holds up smaller ones, of its own or of other tenants,
 /// that fit. A large request may then wait while smaller ones keep taking memory, but only up to
-/// [`IngesterConfig::queue_timeout`], after which it fails: with 503 if the memory of all requests
+/// [`RequestLimits::queue_timeout`], after which it fails: with 503 if the memory of all requests
 /// or the decode slots are taken, which senders retry, and with 429 if its tenant's share is.
 #[derive(Debug)]
-pub(crate) struct RequestBudget {
+pub struct RequestBudget {
     /// Bytes requests can reserve in total.
     capacity: usize,
     /// Bytes one tenant can reserve.
@@ -94,8 +224,10 @@ pub(crate) struct RequestBudget {
     /// Woken whenever reservations shrink, for requests that wait for memory or for their
     /// tenant's share.
     freed: Notify,
-    /// Slots of requests being decoded and committed.
+    /// Slots of requests being decoded.
     decodes: Arc<Semaphore>,
+    /// Number of decode slots.
+    decode_slots: usize,
     /// Longest wait for memory or a decode slot.
     wait: Duration,
 }
@@ -110,23 +242,26 @@ struct BudgetState {
 }
 
 impl RequestBudget {
-    /// Creates the budget of `config`, minus the memory of the decoders it pools.
-    pub(crate) fn new(config: &IngesterConfig) -> Self {
-        let capacity = config
-            .max_request_bytes
-            .saturating_sub(config.pooled_decoder_bytes());
+    /// Creates the budget of `limits`, minus the memory of the decoders it pools.
+    #[must_use]
+    pub fn new(limits: &RequestLimits) -> Self {
+        let capacity = limits
+            .max_bytes
+            .saturating_sub(limits.pooled_decoder_bytes());
         Self {
             capacity,
-            tenant_limit: config.max_tenant_request_bytes.min(capacity),
+            tenant_limit: limits.max_tenant_bytes.min(capacity),
             state: Mutex::default(),
             freed: Notify::new(),
-            decodes: Arc::new(Semaphore::new(config.max_concurrent_decodes)),
-            wait: config.queue_timeout,
+            decodes: Arc::new(Semaphore::new(limits.decode_slots)),
+            decode_slots: limits.decode_slots,
+            wait: limits.queue_timeout,
         }
     }
 
     /// Returns an empty reservation of `tenant_id`, to grow with [`Reservation::resize`].
-    pub(crate) fn reservation(self: &Arc<Self>, tenant_id: &str) -> Reservation {
+    #[must_use]
+    pub fn reservation(self: &Arc<Self>, tenant_id: &str) -> Reservation {
         Reservation {
             budget: Arc::clone(self),
             tenant_id: tenant_id.to_owned(),
@@ -134,27 +269,35 @@ impl RequestBudget {
         }
     }
 
-    /// Waits up to [`IngesterConfig::queue_timeout`] for a slot to decode and commit a request.
-    pub(crate) async fn decode_slot(&self) -> Result<OwnedSemaphorePermit> {
+    /// Waits up to [`RequestLimits::queue_timeout`] for a slot to decode a request.
+    pub async fn decode_slot(&self) -> Result<DecodeSlot> {
         match tokio::time::timeout(self.wait, Arc::clone(&self.decodes).acquire_owned()).await {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) | Err(_) => Err(Error::DecodersBusy),
+            Ok(Ok(permit)) => Ok(DecodeSlot { _permit: permit }),
+            Ok(Err(_)) | Err(_) => Err(AdmissionError::DecodersBusy),
         }
     }
 
+    /// Requests decoded at once, see [`RequestLimits::decode_slots`].
+    #[must_use]
+    pub fn decode_slots(&self) -> usize {
+        self.decode_slots
+    }
+
     /// Bytes one tenant can reserve.
-    pub(crate) fn tenant_limit(&self) -> usize {
+    #[must_use]
+    pub fn tenant_limit(&self) -> usize {
         self.tenant_limit
     }
 
     /// Bytes reserved by all requests.
-    pub(crate) fn reserved_bytes(&self) -> usize {
+    #[must_use]
+    pub fn reserved_bytes(&self) -> usize {
         self.lock().reserved
     }
 
     /// Bytes reserved by all requests of `tenant_id`.
-    #[cfg(test)]
-    fn tenant_bytes(&self, tenant_id: &str) -> usize {
+    #[must_use]
+    pub fn tenant_bytes(&self, tenant_id: &str) -> usize {
         self.lock().tenants.get(tenant_id).copied().unwrap_or(0)
     }
 
@@ -168,13 +311,13 @@ impl RequestBudget {
         let mut state = self.lock();
         let used = state.tenants.get(tenant_id).copied().unwrap_or(0);
         if used.saturating_add(delta) > self.tenant_limit {
-            return Err(Error::TenantRequestMemoryFull {
+            return Err(AdmissionError::TenantMemoryFull {
                 tenant_id: tenant_id.to_owned(),
                 limit: self.tenant_limit,
             });
         }
         if state.reserved.saturating_add(delta) > self.capacity {
-            return Err(Error::RequestMemoryFull {
+            return Err(AdmissionError::MemoryFull {
                 limit: self.capacity,
             });
         }
@@ -204,7 +347,7 @@ impl RequestBudget {
 
 /// Request memory held by one request. Dropping it returns the memory to the budget.
 #[derive(Debug)]
-pub(crate) struct Reservation {
+pub struct Reservation {
     budget: Arc<RequestBudget>,
     tenant_id: String,
     bytes: usize,
@@ -212,10 +355,10 @@ pub(crate) struct Reservation {
 
 impl Reservation {
     /// Changes the reservation to `bytes`. Shrinking never waits. Growing waits up to
-    /// [`IngesterConfig::queue_timeout`] for memory and, if the tenant would hold more than
-    /// [`IngesterConfig::max_tenant_request_bytes`], for the tenant's other requests to return
+    /// [`RequestLimits::queue_timeout`] for memory and, if the tenant would hold more than
+    /// [`RequestLimits::max_tenant_bytes`], for the tenant's other requests to return
     /// theirs. On failure the reservation is unchanged.
-    pub(crate) async fn resize(&mut self, bytes: usize) -> Result<()> {
+    pub async fn resize(&mut self, bytes: usize) -> Result<()> {
         let budget = Arc::clone(&self.budget);
         if bytes <= self.bytes {
             budget.give_back(&self.tenant_id, self.bytes - bytes);
@@ -224,7 +367,7 @@ impl Reservation {
         }
         let limit = budget.tenant_limit;
         if bytes > limit {
-            return Err(Error::RequestTooLarge { bytes, limit });
+            return Err(AdmissionError::TooLarge { bytes, limit });
         }
         let delta = bytes - self.bytes;
         let deadline = tokio::time::Instant::now() + budget.wait;
@@ -250,8 +393,8 @@ impl Reservation {
     }
 
     /// Bytes reserved.
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
+    #[must_use]
+    pub fn bytes(&self) -> usize {
         self.bytes
     }
 }
@@ -269,17 +412,17 @@ impl Drop for Reservation {
 /// an estimate the decoder does not enforce, so it is the first to be cut down when the request has
 /// little room, and a request is never rejected for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DecodeReservation {
+pub struct DecodeReservation {
     /// Limits the decoder enforces, so that the request cannot use more than was reserved for its
     /// decompressed bytes and expanded labels.
-    pub(crate) limits: DecodeLimits,
+    limits: DecodeLimits,
     /// Decompressed bytes reserved for.
     decoded: usize,
     /// Bytes reserved for staged samples and the decoded batch, at most
     /// [`BATCH_BYTES_PER_DECODED_BYTE`] per decompressed byte.
     batch: usize,
     /// Memory reserved for decoding, on top of the body.
-    pub(crate) bytes: usize,
+    bytes: usize,
     /// Times the request is decoded with this reservation, counting this one.
     decodes: usize,
 }
@@ -288,7 +431,7 @@ impl DecodeReservation {
     /// Estimates what decoding `body` needs from the size its header declares, or, for zstd, from
     /// the size of the body and the content size its first frame declares, within the `room`
     /// bytes the request may still reserve: its tenant's share,
-    /// [`IngesterConfig::max_tenant_request_bytes`] capped at the request memory, less its body.
+    /// [`RequestLimits::max_tenant_bytes`] capped at the request memory, less its body.
     ///
     /// What is speculative, the batch, the decompressed size of zstd, and the expanded labels, is
     /// cut down to fit `room`, so that a request is not rejected for an estimate. If decoding hits
@@ -301,12 +444,8 @@ impl DecodeReservation {
     /// A request reserves up front at most half of `room`, or its declared decompressed size and
     /// the least labels if those are more, so that it leaves room for the tenant's other requests
     /// and for widening whichever limit it hits.
-    pub(crate) fn estimate(
-        config: &Rw2Config,
-        encoding: Compression,
-        body: &[u8],
-        room: usize,
-    ) -> Self {
+    #[must_use]
+    pub fn estimate(config: &Rw2Config, encoding: Compression, body: &[u8], room: usize) -> Self {
         let max = config.decode_limits();
         let (decoded, decoded_limit) = match decoded_len_hint(encoding, body) {
             // The declared size is exact, and the decoder checks it before it allocates.
@@ -363,6 +502,19 @@ impl DecodeReservation {
         Self::new(DecodeLimits::new(decoded, labels), decoded, batch, 1)
     }
 
+    /// Limits the decoder enforces, to pass to
+    /// [`Rw2Decoder::decode_http_with_limits`](crate::Rw2Decoder::decode_http_with_limits).
+    #[must_use]
+    pub fn limits(&self) -> DecodeLimits {
+        self.limits
+    }
+
+    /// Memory to reserve for decoding, on top of the body.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     fn new(limits: DecodeLimits, decoded: usize, batch: usize, decodes: usize) -> Self {
         let bytes = decoded
             .saturating_add(batch)
@@ -382,8 +534,9 @@ impl DecodeReservation {
     /// `config` and to what fits into `room` bytes. Growing the decompressed bytes may give back
     /// labels down to the least, because decoding did not reach them, and growing either may cut
     /// down the batch. Returns `None` if it cannot grow; callers pass `error` through [`exhausted`].
-    pub(crate) fn widen(&self, config: &Rw2Config, error: &Error, room: usize) -> Option<Self> {
-        let Error::Ingest(IngestError::DecodeLimitExceeded { kind, .. }) = error else {
+    #[must_use]
+    pub fn widen(&self, config: &Rw2Config, error: &IngestError, room: usize) -> Option<Self> {
+        let IngestError::DecodeLimitExceeded { kind, .. } = error else {
             return None;
         };
         if self.decodes >= MAX_DECODES {
@@ -458,11 +611,10 @@ fn least_labels(max: &DecodeLimits, room: usize) -> usize {
 /// [`DecodeLimitExceeded`](IngestError::DecodeLimitExceeded), a retryable 429, but `widen` grew it
 /// as far as the tenant's share and [`MAX_DECODES`] allow, so retrying cannot help: return the
 /// [`PayloadTooLarge`](IngestError::PayloadTooLarge) with the limit it reached, 413.
-pub(crate) fn exhausted(error: Error) -> Error {
+#[must_use]
+pub fn exhausted(error: IngestError) -> IngestError {
     match error {
-        Error::Ingest(IngestError::DecodeLimitExceeded { limit, .. }) => {
-            IngestError::PayloadTooLarge { limit }.into()
-        }
+        IngestError::DecodeLimitExceeded { limit, .. } => IngestError::PayloadTooLarge { limit },
         error => error,
     }
 }
@@ -472,20 +624,22 @@ mod tests {
     use super::*;
 
     /// The error of the decoder hitting `kind` of a reservation at `limit`, below the config.
-    fn hit(kind: DecodeLimit, limit: usize) -> Error {
-        Error::Ingest(IngestError::DecodeLimitExceeded { kind, limit })
+    fn hit(kind: DecodeLimit, limit: usize) -> IngestError {
+        IngestError::DecodeLimitExceeded { kind, limit }
     }
 
     fn budget(capacity: usize, tenant_limit: usize) -> Arc<RequestBudget> {
-        let mut config = IngesterConfig::new("data");
-        config.max_request_bytes = capacity;
-        config.max_tenant_request_bytes = tenant_limit;
-        config.max_concurrent_decodes = 1;
-        // Tests run on Tokio's paused clock, so this is never reached by accident on a slow host.
-        config.queue_timeout = Duration::from_secs(1);
+        let mut limits = RequestLimits {
+            max_bytes: capacity,
+            max_tenant_bytes: tenant_limit,
+            decode_slots: 1,
+            // Tests run on Tokio's paused clock, so this is never reached by accident on a slow
+            // host.
+            queue_timeout: Duration::from_secs(1),
+        };
         // Leave the whole budget to requests.
-        config.max_request_bytes += config.pooled_decoder_bytes();
-        Arc::new(RequestBudget::new(&config))
+        limits.max_bytes += limits.pooled_decoder_bytes();
+        Arc::new(RequestBudget::new(&limits))
     }
 
     #[tokio::test(start_paused = true)]
@@ -496,7 +650,7 @@ mod tests {
         let mut b = budget.reservation("b");
         assert!(matches!(
             b.resize(600 << 10).await,
-            Err(Error::RequestMemoryFull { .. })
+            Err(AdmissionError::MemoryFull { .. })
         ));
         assert_eq!(b.bytes(), 0);
         assert_eq!(budget.tenant_bytes("b"), 0);
@@ -518,7 +672,7 @@ mod tests {
         let mut a2 = budget.reservation("a");
         assert!(matches!(
             a2.resize(200 << 10).await,
-            Err(Error::TenantRequestMemoryFull { .. })
+            Err(AdmissionError::TenantMemoryFull { .. })
         ));
         // Other tenants still get the rest.
         let mut b = budget.reservation("b");
@@ -527,7 +681,7 @@ mod tests {
         let mut big = budget.reservation("c");
         assert!(matches!(
             big.resize(600 << 10).await,
-            Err(Error::RequestTooLarge { .. })
+            Err(AdmissionError::TooLarge { .. })
         ));
     }
 
@@ -564,7 +718,7 @@ mod tests {
         let mut a3 = budget.reservation("a");
         assert!(matches!(
             a3.resize(100 << 10).await,
-            Err(Error::TenantRequestMemoryFull { .. })
+            Err(AdmissionError::TenantMemoryFull { .. })
         ));
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         assert_eq!(a3.bytes(), 0);
@@ -661,7 +815,7 @@ mod tests {
         let slot = budget.decode_slot().await.unwrap();
         assert!(matches!(
             budget.decode_slot().await,
-            Err(Error::DecodersBusy)
+            Err(AdmissionError::DecodersBusy)
         ));
         drop(slot);
         let _slot = budget.decode_slot().await.unwrap();
@@ -719,7 +873,8 @@ mod tests {
             .unwrap();
         assert_eq!(wider.limits.max_expanded_label_bytes, 4 * MIN_LABEL_BYTES);
         assert_eq!(wider.limits.max_decoded_bytes, 64_000);
-        assert!(zstd.widen(&config, &Error::DecodersBusy, room).is_none());
+        let busy = IngestError::Unavailable("busy".into());
+        assert!(zstd.widen(&config, &busy, room).is_none());
 
         // Limits stop at the config and at the room the tenant has.
         let mut at_max = wider;
@@ -993,7 +1148,7 @@ mod tests {
         let zstd = DecodeReservation::estimate(&config, Compression::Zstd, &[0; 1000], usize::MAX);
         // The decoder returns `PayloadTooLarge` only for a limit of the config, which no
         // reservation can raise.
-        let configured = Error::Ingest(IngestError::PayloadTooLarge { limit: 16_000 });
+        let configured = IngestError::PayloadTooLarge { limit: 16_000 };
         assert!(zstd.widen(&config, &configured, usize::MAX).is_none());
         assert_eq!(exhausted(configured).http_status_code(), 413);
 
@@ -1001,13 +1156,13 @@ mod tests {
         assert_eq!(tightened.http_status_code(), 429);
         assert!(matches!(
             exhausted(tightened),
-            Error::Ingest(IngestError::PayloadTooLarge {
+            IngestError::PayloadTooLarge {
                 limit: MIN_LABEL_BYTES
-            })
+            }
         ));
         assert!(matches!(
-            exhausted(Error::DecodersBusy),
-            Error::DecodersBusy
+            exhausted(IngestError::Unavailable("busy".into())),
+            IngestError::Unavailable(_)
         ));
     }
 
@@ -1159,7 +1314,7 @@ mod tests {
         assert_eq!(estimate.bytes, MIN_LABEL_BYTES);
         let max = config.decode_limits().max_decoded_bytes;
         assert_eq!(estimate.limits.max_decoded_bytes, max);
-        let too_large = Error::Ingest(IngestError::PayloadTooLarge { limit: max });
+        let too_large = IngestError::PayloadTooLarge { limit: max };
         assert!(estimate.widen(&config, &too_large, usize::MAX).is_none());
     }
 

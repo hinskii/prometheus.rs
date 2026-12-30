@@ -14,15 +14,17 @@
 //! Memory of reading request bodies, in a test binary of its own because it counts the
 //! allocations of the whole process.
 
+#![cfg(feature = "router")]
+
 mod common;
 
 use std::sync::Arc;
 
 use benchfmt::ProcessAlloc;
 use common::TempDir;
-use prometheus_ingest::RW2_CONTENT_TYPE;
-use prometheus_ingester::http::{AppState, TENANT_HEADER, router};
-use prometheus_ingester::{Ingester, IngesterConfig};
+use prometheus_ingest::{RW2_CONTENT_TYPE, TENANT_HEADER};
+use prometheus_ingester::{Ingester, IngesterConfig, LocalForwarder};
+use prometheus_router::http_router as router;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -36,8 +38,11 @@ async fn bodies_in_tiny_frames_allocate_about_their_size() {
     const BODY_BYTES: usize = 1 << 20;
     let dir = TempDir::new("http-tiny-frames");
     let ingester = Arc::new(Ingester::open(IngesterConfig::new(dir.path())).unwrap());
-    let state = Arc::new(AppState::new(Arc::clone(&ingester)));
-    state.set_ready(true);
+    let state = Arc::new(
+        LocalForwarder::new(Arc::clone(&ingester))
+            .into_http_state()
+            .unwrap(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router(state)).await });

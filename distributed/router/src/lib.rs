@@ -257,6 +257,20 @@ impl Router {
         !self.discovery.peers().is_empty()
     }
 
+    /// Returns why the router cannot take writes now: it has no peers, or
+    /// [`ShardForwarder::readiness`] says they cannot take them.
+    pub fn readiness(&self) -> Result<(), String> {
+        if !self.has_peers() {
+            return Err("no ingester peers available".to_owned());
+        }
+        self.forwarder.readiness()
+    }
+
+    /// Rejects a write of `tenant_id` before its body is read if [`ShardForwarder::admit`] does.
+    pub fn admit(&self, tenant_id: &str) -> Result<(), IngestError> {
+        self.forwarder.admit(tenant_id)
+    }
+
     /// Partitions `batch` across the current peer snapshot according to [`Self::shard_by_labels`]
     /// and forwards every shard concurrently over Arrow Flight `do_put`.
     pub async fn route_batch(

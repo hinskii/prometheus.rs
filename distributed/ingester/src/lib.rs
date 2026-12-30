@@ -30,11 +30,11 @@
 //!
 //! [#23]: https://github.com/prometheus-community/prometheus.rs/issues/23
 
-mod admission;
 mod config;
 mod cut;
 mod error;
-pub mod http;
+#[cfg(feature = "router")]
+mod forward;
 mod ingester;
 mod parts;
 mod tenant;
@@ -47,6 +47,8 @@ pub use config::{
 };
 pub use cut::run_ingester_cut;
 pub use error::{Error, Result};
+#[cfg(feature = "router")]
+pub use forward::LocalForwarder;
 pub use ingester::{CutReport, Ingester};
 pub use parts::{PART_EXTENSION, Part};
 pub use tenant::{MAX_TENANT_ID_LEN, validate_tenant_id};

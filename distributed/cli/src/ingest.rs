@@ -19,12 +19,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use prometheus_ingester::http::{self, AppState};
 use prometheus_ingester::{
     DEFAULT_MAX_CONCURRENT_CUTS, DEFAULT_MAX_LOCAL_BYTES, DEFAULT_MAX_TENANTS,
     DEFAULT_MEMORY_BYTES, DEFAULT_PART_INTERVAL, DEFAULT_TENANT_ID, Ingester, IngesterConfig,
-    run_ingester_cut,
+    LocalForwarder, run_ingester_cut,
 };
+use prometheus_router::{HttpState, http_router};
 use prometheus_vortex::CompressionPreset;
 
 const DEFAULT_WEB_LISTEN: &str = "0.0.0.0:9090";
@@ -326,16 +326,17 @@ async fn serve(
     let listener = tokio::net::TcpListener::bind(&cli.web_listen)
         .await
         .map_err(|e| format!("binding --web.listen-address {}: {e}", cli.web_listen))?;
-    let state = Arc::new(AppState::new(Arc::clone(&ingester)));
+    let state = Arc::new(LocalForwarder::new(Arc::clone(&ingester)).into_http_state()?);
     serve_listener(listener, state, ingester, cli.drain_timeout, shutdown).await
 }
 
-/// Serves Remote Write 2.0 for `ingester` on `listener`, with the handlers' `state`, and cuts
-/// parts until `shutdown` completes. Then it marks the ingester as stopping, waits up to
-/// `drain_timeout` for in-flight writes, and cuts all samples in memory into parts.
+/// Serves Remote Write 2.0 for `ingester` on `listener` with the `prom-router` endpoints of
+/// `state`, whose only shard is the ingester, and cuts parts until `shutdown` completes. Then it
+/// marks the router as stopping, waits up to `drain_timeout` for in-flight writes, and cuts all
+/// samples in memory into parts.
 async fn serve_listener(
     listener: tokio::net::TcpListener,
-    state: Arc<AppState>,
+    state: Arc<HttpState>,
     ingester: Arc<Ingester>,
     drain_timeout: Duration,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -349,7 +350,6 @@ async fn serve_listener(
         let _ = cutting_stopped.await;
     }));
 
-    state.set_ready(true);
     let server_state = Arc::clone(&state);
     let (draining, drain_started) = tokio::sync::oneshot::channel::<()>();
     let (stop_serving, serving_stopped) = tokio::sync::watch::channel(false);
@@ -369,7 +369,7 @@ async fn serve_listener(
         // TODO(saswatamcode): #101 Add an HTTP/1 `header_read_timeout` and a connection limit, as
         // for `route`, so that connections that never finish their headers are bounded like
         // bodies are by `body_timeout` and `RequestBudget`.
-        axum::serve(listener, http::router(state))
+        axum::serve(listener, http_router(state))
             .with_graceful_shutdown(stopped(serving_stopped))
             .await
             .map_err(|e| std::io::Error::other(format!("HTTP server: {e}")))
@@ -503,8 +503,6 @@ fn split_number(value: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
-
-    use prometheus_ingester::http::Readiness;
 
     use super::*;
 
@@ -780,7 +778,7 @@ mod tests {
     /// A served ingester, see [`start`].
     struct Served {
         addr: std::net::SocketAddr,
-        state: Arc<AppState>,
+        state: Arc<HttpState>,
         ingester: Arc<Ingester>,
         shutdown: tokio::sync::oneshot::Sender<()>,
         task: tokio::task::JoinHandle<Result<(), String>>,
@@ -790,8 +788,11 @@ mod tests {
     /// `/-/ready` succeeds.
     async fn start(dir: &TempDir, drain_timeout: Duration) -> Served {
         let ingester = Arc::new(Ingester::open(IngesterConfig::new(&dir.0)).unwrap());
-        let state = Arc::new(AppState::new(Arc::clone(&ingester)));
-        assert_eq!(state.readiness(), Readiness::NotReady);
+        let state = Arc::new(
+            LocalForwarder::new(Arc::clone(&ingester))
+                .into_http_state()
+                .unwrap(),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -859,7 +860,7 @@ mod tests {
             shutdown,
             task,
         } = start(&dir, Duration::from_secs(30)).await;
-        assert_eq!(state.readiness(), Readiness::Ready);
+        assert!(state.is_ready());
         let body = rw2_body();
         let written = start_request(addr, &write_head(body.len()), &body).await;
         assert_eq!(status(written).await, "HTTP/1.1 204 No Content");
@@ -871,7 +872,7 @@ mod tests {
         wait_for_request_bytes(&ingester, 1).await;
         shutdown.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while state.readiness() != Readiness::Stopping {
+        while state.is_ready() {
             assert!(Instant::now() < deadline, "never started stopping");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

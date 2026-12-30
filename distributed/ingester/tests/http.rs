@@ -11,7 +11,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! HTTP endpoints of `prom-ingester`.
+//! Remote Write 2.0 over HTTP into an ingester, through the `prom-router` endpoints with a
+//! [`LocalForwarder`] as their only shard, as `prometheus-distributed ingest` serves them.
+
+#![cfg(feature = "router")]
 
 mod common;
 
@@ -22,9 +25,9 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
 use common::{Series, TempDir, rw2_body};
-use prometheus_ingest::{RW2_ACCEPT, RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE};
-use prometheus_ingester::http::{AppState, Readiness, TENANT_HEADER, router};
-use prometheus_ingester::{DECODER_RETAINED_BYTES, Ingester, IngesterConfig};
+use prometheus_ingest::{RW2_ACCEPT, RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE, TENANT_HEADER};
+use prometheus_ingester::{DECODER_RETAINED_BYTES, Ingester, IngesterConfig, LocalForwarder};
+use prometheus_router::{HttpState, http_router as router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tower::ServiceExt;
@@ -34,13 +37,16 @@ const UP: &[(&str, &str)] = &[("__name__", "up"), ("job", "api")];
 fn setup(
     dir: &TempDir,
     config: impl FnOnce(&mut IngesterConfig),
-) -> (Arc<AppState>, Arc<Ingester>) {
+) -> (Arc<HttpState>, Arc<Ingester>) {
     let mut cfg = IngesterConfig::new(dir.path());
     config(&mut cfg);
     let ingester = Arc::new(Ingester::open(cfg).unwrap());
-    let state = Arc::new(AppState::new(Arc::clone(&ingester)));
-    state.set_ready(true);
-    (state, ingester)
+    (state_of(&ingester), ingester)
+}
+
+fn state_of(ingester: &Arc<Ingester>) -> Arc<HttpState> {
+    let forwarder = LocalForwarder::new(Arc::clone(ingester));
+    Arc::new(forwarder.into_http_state().unwrap())
 }
 
 fn write_request(tenant: Option<&str>, content_type: &str, body: Vec<u8>) -> Request<Body> {
@@ -313,18 +319,23 @@ async fn write_over_the_series_limit_returns_400_with_what_was_written() {
             samples: &[(1_000, 1.0)],
         })
         .collect();
-    let (status, headers) = send(
-        &app,
-        write_request(None, RW2_CONTENT_TYPE, rw2_body(&series)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let written: u64 = headers["x-prometheus-remote-write-samples-written"]
+    let response = app
+        .oneshot(write_request(None, RW2_CONTENT_TYPE, rw2_body(&series)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let written: u64 = response.headers()["x-prometheus-remote-write-samples-written"]
         .to_str()
         .unwrap()
         .parse()
         .unwrap();
     assert!(written > 0 && written < 100, "{written}");
+    // The response says why, not only that the shard failed.
+    let message = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let message = String::from_utf8_lossy(&message);
+    assert!(message.contains("series"), "{message}");
 }
 
 #[tokio::test]
@@ -357,7 +368,7 @@ async fn write_rejects_bodies_over_the_limit() {
 async fn health_and_readiness() {
     let dir = TempDir::new("http-health");
     let ingester = Arc::new(Ingester::open(IngesterConfig::new(dir.path())).unwrap());
-    let state = Arc::new(AppState::new(Arc::clone(&ingester)));
+    let state = state_of(&ingester);
     let app = router(Arc::clone(&state));
     let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
     let write = || {
@@ -369,12 +380,19 @@ async fn health_and_readiness() {
     };
     const STOPPING: &str = "x-prometheus-stopping";
 
-    // Starting: not ready, and not stopping either, as in Prometheus.
-    assert_eq!(state.readiness(), Readiness::NotReady);
+    assert_eq!(send(&app, get("/-/healthy")).await.0, StatusCode::OK);
+    let (status, headers) = send(&app, get("/-/ready")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key(STOPPING));
+    assert_eq!(send(&app, write()).await.0, StatusCode::NO_CONTENT);
+
+    // Shutting down: writes and readiness fail, with `X-Prometheus-Stopping: true` as in
+    // Prometheus.
+    state.set_stopping();
     assert_eq!(send(&app, get("/-/healthy")).await.0, StatusCode::OK);
     let (status, headers) = send(&app, get("/-/ready")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(headers[STOPPING], "false");
+    assert_eq!(headers[STOPPING], "true");
     let response = app.clone().oneshot(write()).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[SAMPLES_WRITTEN], "0");
@@ -382,33 +400,27 @@ async fn health_and_readiness() {
         .await
         .unwrap();
     assert!(
-        String::from_utf8_lossy(&message).contains("not ready"),
+        String::from_utf8_lossy(&message).contains("stopping"),
         "{message:?}"
     );
 
-    state.set_ready(true);
-    let (status, headers) = send(&app, get("/-/ready")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!headers.contains_key(STOPPING));
-    assert_eq!(send(&app, write()).await.0, StatusCode::NO_CONTENT);
-
-    // Shutting down.
-    state.set_stopping();
-    assert_eq!(send(&app, get("/-/healthy")).await.0, StatusCode::OK);
-    let (status, headers) = send(&app, get("/-/ready")).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(headers[STOPPING], "true");
+    // A closed ingester cannot take writes, whatever the router's state.
+    let state = state_of(&ingester);
+    let app = router(Arc::clone(&state));
+    ingester.close();
+    let response = app.clone().oneshot(get("/-/ready")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[STOPPING], "false");
+    let message = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&message).contains("shutting down"),
+        "{message:?}"
+    );
     let (status, headers) = send(&app, write()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers[SAMPLES_WRITTEN], "0");
-
-    // A closed ingester is stopping, whatever the state says.
-    state.set_ready(true);
-    ingester.close();
-    assert_eq!(state.readiness(), Readiness::Stopping);
-    let (status, headers) = send(&app, get("/-/ready")).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(headers[STOPPING], "true");
 }
 
 fn go_request() -> Vec<u8> {
@@ -489,7 +501,7 @@ async fn write_merges_ha_replicas_without_the_replica_label() {
 }
 
 /// Serves `state` on a local port, for tests that need a real connection.
-async fn serve(state: Arc<AppState>) -> std::net::SocketAddr {
+async fn serve(state: Arc<HttpState>) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router(state)).await });
@@ -829,5 +841,38 @@ async fn writes_with_more_labels_than_estimated_are_decoded_again() {
     )
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(ingester.request_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_the_ingester_would_reject_are_rejected_before_their_body_is_read() {
+    let dir = TempDir::new("http-admit");
+    let (state, ingester) = setup(&dir, |_| {});
+    let addr = serve(state).await;
+    // Sends the head of a write of 1000 bytes and only 10 of them, so a server that read the body
+    // would wait for the rest until its body timeout of 30s.
+    let start = |tenant: &'static str| async move {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /api/v1/write HTTP/1.1\r\nHost: ingester\r\nContent-Type: {RW2_CONTENT_TYPE}\r\n\
+             Content-Encoding: snappy\r\n{TENANT_HEADER}: {tenant}\r\nContent-Length: 1000\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&[0; 10]).await.unwrap();
+        stream
+    };
+    let answer = |mut stream: TcpStream| async move {
+        tokio::time::timeout(Duration::from_secs(5), read_status(&mut stream))
+            .await
+            .expect("rejected before the body was read")
+    };
+
+    // A tenant ID that the router accepts but the ingester does not.
+    let stream = start("Team-A").await;
+    assert_eq!(answer(stream).await, "HTTP/1.1 400 Bad Request");
+    // A closed ingester.
+    ingester.close();
+    let stream = start("team-a").await;
+    assert_eq!(answer(stream).await, "HTTP/1.1 503 Service Unavailable");
     assert_eq!(ingester.request_bytes(), 0);
 }
