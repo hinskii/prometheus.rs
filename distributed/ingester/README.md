@@ -21,7 +21,7 @@ Ingester::push_rw2 (RW 2.0 body) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenan
   yet. While cuts keep up, that is at most one part interval. If they fail or fall behind, for
   example on a slow or full disk, a tenant whose oldest unwritten sample was committed
   `max_unflushed_age` ago (default three part intervals) gets `Error::FlushBehind` (503) on
-  writes, and `Ingester::is_flush_behind` returns `true`, so that callers can write elsewhere
+  writes, ahead of the 429s its filling memory would cause, and `Ingester::is_flush_behind` returns `true`, so that callers can write elsewhere
   instead of piling up samples a crash would lose.
 - Tenants are cut independently. Each tenant's sealed tables are written in order by a task of its
   own, and up to `max_concurrent_cuts` (default 2) parts of different tenants are written at a
@@ -62,7 +62,8 @@ Ingester::push_rw2 (RW 2.0 body) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenan
   write or a tick's cut runs, memory pressure does not ask for another; the last one to end asks
   if pressure asked for a write meanwhile. A request larger than one table maps to 413.
 - Parts are compressed and written on a runtime of their own (`cut_threads`, default a quarter of
-  the cores), so that a cut never occupies the threads of the caller.
+  the cores), so that a cut never occupies the threads of the caller. At most `cut_threads`
+  tenants without samples have their idle series evicted at a time.
 - `IngesterConfig::preset` picks how parts are compressed: `compact` (default, Pco for numbers and
   Zstd for strings) or `default` (Vortex's adaptive compressor).
 - `Rw2Config` replica labels drop HA replica labels, so that the samples of all replicas of a

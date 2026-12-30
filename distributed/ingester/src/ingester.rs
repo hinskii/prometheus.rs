@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
-use prometheus_ingest::{Rw2Decoder, Rw2ResponseHeaders};
+use prometheus_ingest::{
+    Rw2Decoder, Rw2ResponseHeaders, parse_content_encoding, parse_rw2_content_type,
+};
 use prometheus_storage::{MemTable, PartialAppend, SealedTable, Tenants};
 use prometheus_vortex::{CompressionPreset, VortexSession, default_session, write_vortex_file};
 use tokio::sync::{OwnedMutexGuard, RwLock, Semaphore};
@@ -110,6 +112,10 @@ pub struct Ingester {
     /// One permit for each part that is built and written, see
     /// [`IngesterConfig::max_concurrent_cuts`].
     writers: Arc<Semaphore>,
+    /// One permit for each tenant whose idle series are evicted, [`IngesterConfig::cut_threads`]
+    /// in all, so that a tick over many tenants without samples does not scan their series on
+    /// more blocking threads than the cut runtime has workers.
+    evictions: Arc<Semaphore>,
     /// Held for reading while a part is written, so that a recount of local parts does not run at
     /// the same time.
     writing: Arc<RwLock<()>>,
@@ -290,6 +296,7 @@ impl Ingester {
         let tenants = Tenants::new(config.rw2.ingest().schema().clone(), config.limits);
         let cut_runtime = CutRuntime::new(config.cut_threads)?;
         let writers = Arc::new(Semaphore::new(config.max_concurrent_cuts));
+        let evictions = Arc::new(Semaphore::new(config.cut_threads));
         let parts = Arc::new(parts);
         let writing = Arc::default();
         let flush_needed = Arc::<tokio::sync::Notify>::default();
@@ -317,6 +324,7 @@ impl Ingester {
             flush_needed,
             tenant_cuts: Mutex::default(),
             writers,
+            evictions,
             writing,
             open: StdRwLock::new(true),
             flushes,
@@ -334,7 +342,8 @@ impl Ingester {
     /// Decodes a Remote Write 2.0 HTTP request body and commits its samples for `tenant_id`.
     ///
     /// `content_type` and `content_encodings` are the values of the request's `Content-Type` and
-    /// `Content-Encoding` headers. This decodes and copies the whole request on the calling
+    /// `Content-Encoding` headers. They are checked first, so that an unsupported protocol or
+    /// encoding fails with an ingest error that maps to 415 before any other rejection. This decodes and copies the whole request on the calling
     /// thread, so async callers should run it with [`tokio::task::spawn_blocking`].
     ///
     /// Commits all samples of the request or none, with one exception: new series that do not fit
@@ -362,6 +371,10 @@ impl Ingester {
         content_encodings: impl IntoIterator<Item = &'a str>,
         body: &[u8],
     ) -> Result<Rw2ResponseHeaders> {
+        // Negotiate the protocol first, so that an unsupported `Content-Type` or
+        // `Content-Encoding` gets 415 also for an invalid tenant or while writes are rejected.
+        parse_rw2_content_type(content_type)?;
+        let encoding = parse_content_encoding(content_encodings)?;
         validate_tenant_id(tenant_id)?;
         // Reject before decoding when there is no room, so that a backlog costs no CPU. This runs
         // on a blocking thread, so it can recount local parts right away.
@@ -373,7 +386,7 @@ impl Ingester {
             .unwrap_or_else(PoisonError::into_inner)
             .pop()
             .unwrap_or_else(|| Rw2Decoder::new(self.config.rw2.clone()));
-        let decoded = decoder.decode_http(content_type, content_encodings, body);
+        let decoded = decoder.decode_compressed(encoding, body);
         {
             let mut pool = self.decoders.lock().unwrap_or_else(PoisonError::into_inner);
             if pool.len() < self.config.max_concurrent_decodes {
@@ -523,16 +536,19 @@ impl Ingester {
         if table.is_none() && self.tenants.len() >= self.config.limits.max_tenants {
             return Err(prometheus_storage::Error::TooManyTenants.into());
         }
-        self.check_memory(tenant_id, table.as_deref())?;
+        // Before the memory checks: when cuts stall, the tenant's memory fills up too, and its
+        // 429 would make senders that do not retry 429 drop the writes that this 503 keeps.
         let limit = self.config.unflushed_age_limit();
-        match table.and_then(|table| table.unflushed_age()) {
-            Some(age) if age > limit => Err(Error::FlushBehind {
+        if let Some(age) = table.as_deref().and_then(MemTable::unflushed_age)
+            && age > limit
+        {
+            return Err(Error::FlushBehind {
                 tenant_id: tenant_id.to_owned(),
                 age,
                 limit,
-            }),
-            _ => Ok(()),
+            });
         }
+        self.check_memory(tenant_id, table.as_deref())
     }
 
     /// Fails if the memory of all tenants, or the sample memory of `tenant_id`, is within
@@ -940,6 +956,7 @@ impl Ingester {
             session: self.session.clone(),
             preset: self.config.preset,
             writers: Arc::clone(&self.writers),
+            evictions: Arc::clone(&self.evictions),
             writing: Arc::clone(&self.writing),
         }
     }
@@ -991,6 +1008,7 @@ struct PartWriter {
     session: VortexSession,
     preset: CompressionPreset,
     writers: Arc<Semaphore>,
+    evictions: Arc<Semaphore>,
     writing: Arc<RwLock<()>>,
 }
 
@@ -1033,6 +1051,9 @@ impl TenantCutTask {
             _flushing,
         } = self;
         if evict {
+            let Ok(_eviction) = Arc::clone(&writer.evictions).acquire_owned().await else {
+                unreachable!("the eviction semaphore is never closed");
+            };
             let table = Arc::clone(&table);
             tokio::task::spawn_blocking(move || table.evict_idle()).await?;
         }
@@ -1386,6 +1407,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tenant_whose_samples_wait_too_long_gets_503_rather_than_429_for_its_memory() {
+        let dir = TempDir::new("behind-and-full");
+        let mut config = IngesterConfig::new(&dir.0);
+        config.part_interval = Duration::from_millis(10);
+        config.max_unflushed_age = Some(Duration::from_millis(50));
+        config.limits.per_tenant.max_sample_bytes = 2 * SEGMENT_BYTES;
+        let ingester = Ingester::open(config).unwrap();
+        for i in 0..4 {
+            if commit_many(&ingester, "a", i * 10_000, SEGMENT).is_err() {
+                break;
+            }
+        }
+        let err = ingester.room("a", false).unwrap_err();
+        assert!(
+            matches!(err, Error::Storage(prometheus_storage::Error::SamplesFull)),
+            "{err}"
+        );
+        assert_eq!(err.http_status_code(), 429);
+
+        // No cut ran, as if every one had stalled, so the tenant's memory stays full. Senders
+        // retry the 503 by default, but drop writes on a 429.
+        std::thread::sleep(Duration::from_millis(100));
+        let err = ingester.room("a", false).unwrap_err();
+        assert!(matches!(err, Error::FlushBehind { .. }), "{err}");
+        assert_eq!(err.http_status_code(), 503);
+    }
+
+    #[tokio::test]
     async fn series_do_not_count_as_memory_that_flushing_frees() {
         let dir = TempDir::new("series-pressure");
         let mut config = IngesterConfig::new(&dir.0);
@@ -1441,6 +1490,37 @@ mod tests {
             let report = ingester.cut_parts().await.unwrap();
             assert_eq!(report.parts, 0);
         }
+        assert!(
+            ingester.tenants.get("a").is_none(),
+            "the idle tenant is removed once its series are evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn at_most_cut_threads_tenants_evict_idle_series_at_a_time() {
+        let dir = TempDir::new("evict-bounded");
+        let mut config = IngesterConfig::new(&dir.0);
+        config.limits.per_tenant.series_idle_timeout = Duration::ZERO;
+        config.cut_threads = 1;
+        let ingester = Ingester::open(config).unwrap();
+        let table = ingester.table("a").unwrap();
+        table.register("up", [("job", "api")]).unwrap();
+        drop(table);
+
+        // As if another tenant's series were being evicted.
+        let eviction = Arc::clone(&ingester.evictions).acquire_owned().await;
+        let (report, ()) = tokio::join!(ingester.cut_parts(), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                ingester
+                    .tenants
+                    .get("a")
+                    .is_some_and(|table| table.series_bytes() > 0),
+                "evicted without a permit"
+            );
+            drop(eviction);
+        });
+        assert_eq!(report.unwrap().parts, 0);
         assert!(
             ingester.tenants.get("a").is_none(),
             "the idle tenant is removed once its series are evicted"
@@ -1776,13 +1856,13 @@ mod tests {
         );
 
         drop(busy);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while running() > 0 {
-            assert!(Instant::now() < deadline, "the task never ended");
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        // The task's guard counts the flush as ended before it wakes the loop, so wait for the
+        // wakeup rather than for the count.
+        tokio::time::timeout(Duration::from_secs(10), ingester.flush_requested())
+            .await
+            .expect("not woken after the task ended");
+        assert_eq!(running(), 0);
         assert_eq!(tenants_with_parts(&ingester), ["a"]);
-        assert!(flush_was_requested(&ingester).await, "not woken after it");
     }
 
     #[tokio::test]

@@ -99,7 +99,8 @@ pub struct IngesterConfig {
     ///
     /// Cuts run on a runtime of their own, so that compressing a large table never occupies the
     /// workers that accept connections, read request bodies, and answer health checks. Fewer
-    /// threads leave more CPU for decoding requests but make each cut take longer.
+    /// threads leave more CPU for decoding requests but make each cut take longer. At most this
+    /// many tenants without samples have their idle series evicted at a time.
     pub cut_threads: usize,
     /// Most parts written at the same time, each of a different tenant. One tenant's large or
     /// slow part then does not hold up the others. Each writer needs
@@ -111,6 +112,7 @@ pub struct IngesterConfig {
 pub const DEFAULT_PART_INTERVAL: Duration = Duration::from_secs(10);
 /// Default [`IngesterConfig::max_local_bytes`], 10 GiB.
 pub const DEFAULT_MAX_LOCAL_BYTES: u64 = 10 << 30;
+// TODO(#133): use the one `DEFAULT_TENANT_ID` of `prometheus-ingest` once it leaves `feature = "flight"`.
 /// Default [`IngesterConfig::default_tenant_id`], the tenant of writes without a tenant header.
 pub const DEFAULT_TENANT_ID: &str = "anonymous";
 /// Default memory of the ingester, see [`IngesterConfig::set_memory_bytes`], 1 GiB.

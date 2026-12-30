@@ -18,6 +18,7 @@ use crate::{Error, Result};
 /// Longest accepted tenant ID in bytes.
 pub const MAX_TENANT_ID_LEN: usize = 150;
 
+// TODO(#133): share one tenant ID validator with `prometheus-ingest` and the router.
 /// Checks that `tenant_id` can name a tenant.
 ///
 /// Tenant IDs become directory names on local disk and path segments on object storage, so only

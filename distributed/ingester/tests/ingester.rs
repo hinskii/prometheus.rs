@@ -375,6 +375,31 @@ async fn rejects_invalid_requests() {
 }
 
 #[test]
+fn unsupported_protocols_get_415_before_any_other_rejection() {
+    let dir = TempDir::new("negotiate-first");
+    let ingester = open(dir.path());
+    let body = rw2_body(&[Series {
+        labels: UP,
+        samples: &[(1_000, 1.0)],
+    }]);
+    let unsupported = |tenant_id| {
+        for (content_type, encoding) in [("application/json", "snappy"), (RW2_CONTENT_TYPE, "gzip")]
+        {
+            let err = ingester
+                .push_rw2(tenant_id, content_type, [encoding], &body)
+                .unwrap_err();
+            assert_eq!(err.http_status_code(), 415, "{tenant_id}: {err}");
+        }
+    };
+
+    // An invalid tenant would get 400.
+    unsupported("Team-A");
+    // A closed ingester rejects every write with 503.
+    ingester.close();
+    unsupported("team-a");
+}
+
+#[test]
 fn open_ignores_foreign_files() {
     let dir = TempDir::new("foreign");
     drop(open(dir.path()));
