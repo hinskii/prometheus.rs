@@ -12,7 +12,7 @@
 // limitations under the License.
 
 //! Benchmarks for the HTTP port of `route`: a request on a keep-alive connection and a request on
-//! a new connection, over loopback, served the way `route` serves its own routes.
+//! a new connection, over loopback, served by the server loop of `route` with its own routes.
 //!
 //! The server and the client share one thread, so `B/op` and `allocs/op` count both. On a
 //! keep-alive connection the client allocates nothing, so there the two are the server's. `MB/s`
@@ -26,6 +26,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use benchfmt::{CountingAlloc, Suite};
 use prometheus_ingest::Rw2Config;
@@ -33,6 +34,13 @@ use prometheus_router::{HttpState, Peer, Router, StaticDiscovery, http_router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
+
+// `prometheus-distributed` has no library target, so the benchmark compiles the server loop
+// itself. A check of all targets sets `cfg(test)` for a benchmark and does not build its tests,
+// which leaves the helpers of the module's tests unused.
+#[cfg_attr(test, allow(dead_code, unused_imports))]
+#[path = "../src/http_server.rs"]
+mod http_server;
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc::new();
@@ -45,7 +53,7 @@ const WRITE: &[u8] = b"POST /api/v1/write HTTP/1.1\r\nhost: x\r\n\
 content-type: application/x-protobuf;proto=io.prometheus.write.v2.Request\r\n\
 content-encoding: snappy\r\ncontent-length: 10\r\n\r\nnot snappy";
 
-/// Serves the routes of `route` on a loopback port, the way `route` does.
+/// Starts the server loop of `route` on a loopback port, with the routes of `route`.
 fn serve(rt: &Runtime) -> SocketAddr {
     let discovery = Arc::new(StaticDiscovery::new(vec![Peer::from_endpoint(
         "http://127.0.0.1:9",
@@ -53,12 +61,13 @@ fn serve(rt: &Runtime) -> SocketAddr {
     let state = HttpState::new(Arc::new(Router::new(discovery)), Rw2Config::default());
     let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
     let addr = listener.local_addr().expect("local address");
-    let app = http_router(Arc::new(state));
-    rt.spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(std::future::pending())
-            .await
-    });
+    rt.spawn(http_server::serve(
+        listener,
+        http_router(Arc::new(state)),
+        // The default of `route`.
+        Duration::from_secs(330),
+        std::future::pending(),
+    ));
     addr
 }
 

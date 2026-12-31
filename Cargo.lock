@@ -3169,6 +3169,7 @@ dependencies = [
  "axum",
  "benchfmt",
  "futures-util",
+ "hyper-util",
  "prometheus-ingest",
  "prometheus-router",
  "prometheus-schema",
