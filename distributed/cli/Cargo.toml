@@ -39,5 +39,14 @@ prometheus-schema = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
 tonic = { workspace = true, optional = true }
 
+[dev-dependencies]
+benchfmt.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[[bench]]
+name = "route_http"
+harness = false
+required-features = ["router"]
+
 [lints]
 workspace = true
