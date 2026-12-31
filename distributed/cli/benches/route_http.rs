@@ -64,8 +64,9 @@ fn serve(rt: &Runtime) -> SocketAddr {
     rt.spawn(http_server::serve(
         listener,
         http_router(Arc::new(state)),
-        // The default of `route`.
+        // The defaults of `route`.
         Duration::from_secs(330),
+        Duration::from_secs(30),
         std::future::pending(),
     ));
     addr

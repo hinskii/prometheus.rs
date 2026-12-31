@@ -38,6 +38,8 @@ const DEFAULT_WEB_LISTEN: &str = "0.0.0.0:9090";
 /// waits 30 seconds longer, so that such a client closes its connection first and does not send
 /// a request on one that the router is closing.
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(330);
+/// As long as a client has for the body of a request.
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_FLIGHT_LISTEN: &str = "0.0.0.0:9095";
 const DEFAULT_DNS_POLL_SECS: u64 = 10;
 const DEFAULT_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(15);
@@ -58,6 +60,8 @@ flags:
                                         keep their idle connections (default 330)
   --web.body-read-timeout-secs=<n>      Seconds a client has to send a request body before the router
                                         answers 408 (default 30)
+  --web.write-timeout-secs=<n>          Seconds a response may wait once the connection is full of
+                                        responses that the client has not read (default 30)
   --flight.listen-address=<host:port>   OTAP Flight address, or \"none\" to disable (default 0.0.0.0:9095)
   --ingester.endpoints=<url,url,...>    Comma-separated static ingester Flight http:// URLs
   --ingester.dns-name=<host:port>       Headless DNS name polled for ingester Flight peers
@@ -75,6 +79,7 @@ struct CliConfig {
     web_listen: String,
     idle_timeout: Duration,
     body_read_timeout: Duration,
+    write_timeout: Duration,
     flight_listen: Option<String>,
     endpoints: Vec<String>,
     dns_name: Option<String>,
@@ -92,6 +97,7 @@ impl Default for CliConfig {
             web_listen: DEFAULT_WEB_LISTEN.to_owned(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             flight_listen: Some(DEFAULT_FLIGHT_LISTEN.to_owned()),
             endpoints: Vec::new(),
             dns_name: None,
@@ -205,6 +211,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig
             }
             "--web.body-read-timeout-secs" => {
                 cfg.body_read_timeout = parse_timeout_secs(&flag, &val)?;
+            }
+            "--web.write-timeout-secs" => {
+                cfg.write_timeout = parse_timeout_secs(&flag, &val)?;
             }
             "--flight.listen-address" => {
                 cfg.flight_listen = if val.eq_ignore_ascii_case("none") || val.is_empty() {
@@ -345,6 +354,7 @@ async fn run(cli: CliConfig) -> Result<(), String> {
         http_listener,
         http_state,
         cli.idle_timeout,
+        cli.write_timeout,
         flight_server,
         shutdown_signal(),
         DEFAULT_SHUTDOWN_GRACE_PERIOD,
@@ -431,6 +441,7 @@ async fn serve_servers(
     http_listener: tokio::net::TcpListener,
     http_state: Arc<HttpState>,
     idle_timeout: Duration,
+    write_timeout: Duration,
     flight: Option<(
         tokio::net::TcpListener,
         FlightServiceServer<RouterOtapFlightService>,
@@ -446,6 +457,7 @@ async fn serve_servers(
             http_listener,
             http_router(http_state_for_serve),
             idle_timeout,
+            write_timeout,
             async move { wait_shutdown(&mut http_rx).await },
         )
         .await;
@@ -614,6 +626,7 @@ mod tests {
         let cfg = parse(&[endpoints]).unwrap().unwrap();
         assert_eq!(cfg.idle_timeout, Duration::from_secs(330));
         assert_eq!(cfg.body_read_timeout, Duration::from_secs(30));
+        assert_eq!(cfg.write_timeout, Duration::from_secs(30));
 
         // Each flag sets its own timeout only.
         let cfg = parse(&[endpoints, "--web.idle-timeout-secs=4294967295"])
@@ -621,14 +634,27 @@ mod tests {
             .unwrap();
         assert_eq!(cfg.idle_timeout, Duration::from_secs(u32::MAX.into()));
         assert_eq!(cfg.body_read_timeout, DEFAULT_BODY_READ_TIMEOUT);
+        assert_eq!(cfg.write_timeout, DEFAULT_WRITE_TIMEOUT);
 
         let cfg = parse(&[endpoints, "--web.body-read-timeout-secs", "7"])
             .unwrap()
             .unwrap();
         assert_eq!(cfg.idle_timeout, DEFAULT_IDLE_TIMEOUT);
         assert_eq!(cfg.body_read_timeout, Duration::from_secs(7));
+        assert_eq!(cfg.write_timeout, DEFAULT_WRITE_TIMEOUT);
 
-        for flag in ["--web.idle-timeout-secs", "--web.body-read-timeout-secs"] {
+        let cfg = parse(&[endpoints, "--web.write-timeout-secs=9"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.idle_timeout, DEFAULT_IDLE_TIMEOUT);
+        assert_eq!(cfg.body_read_timeout, DEFAULT_BODY_READ_TIMEOUT);
+        assert_eq!(cfg.write_timeout, Duration::from_secs(9));
+
+        for flag in [
+            "--web.idle-timeout-secs",
+            "--web.body-read-timeout-secs",
+            "--web.write-timeout-secs",
+        ] {
             assert_eq!(
                 parse(&[endpoints, &format!("{flag}=0")]),
                 Err(format!("{flag} must be > 0"))
@@ -648,6 +674,7 @@ mod tests {
         for (flag, default) in [
             ("--web.idle-timeout-secs", cfg.idle_timeout),
             ("--web.body-read-timeout-secs", cfg.body_read_timeout),
+            ("--web.write-timeout-secs", cfg.write_timeout),
         ] {
             let (_, rest) = USAGE
                 .split_once(&format!("\n  {flag}=<n> "))
@@ -695,6 +722,7 @@ mod tests {
             http_listener,
             http_state,
             DEFAULT_IDLE_TIMEOUT,
+            DEFAULT_WRITE_TIMEOUT,
             Some((flight_listener, flight_svc)),
             async move {
                 let _ = shutdown_rx.await;
@@ -740,6 +768,7 @@ mod tests {
             http_listener,
             http_state,
             DEFAULT_IDLE_TIMEOUT,
+            DEFAULT_WRITE_TIMEOUT,
             None,
             async move {
                 let _ = shutdown_rx.await;

@@ -15,7 +15,7 @@
 //! tests of the server and of the router cover what the timeouts do.
 #![cfg(feature = "router")]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 const HTTP_LISTEN_PREFIX: &str = "router listening for RW 2.0 HTTP on http://";
 /// Longest wait for `route` to say where it listens.
 const START_GUARD: Duration = Duration::from_secs(30);
-/// Shorter than the default of both timeouts, so a flag that is not applied fails its test.
+/// Shorter than the default of every timeout, so a flag that is not applied fails its test.
 const READ_GUARD: Duration = Duration::from_secs(15);
 
 /// A running `route`, killed when the test ends.
@@ -116,4 +116,33 @@ fn body_read_timeout_flag_answers_408_to_an_unfinished_body() {
 
     assert_eq!(status, "HTTP/1.1 408 Request Timeout\r\n");
     assert!(before.elapsed() >= Duration::from_secs(1));
+}
+
+/// The client sends requests and reads no response. Once the responses no longer fit in the
+/// connection, the router stops taking requests and waits for the client.
+#[test]
+fn write_timeout_flag_closes_a_connection_that_reads_no_response() {
+    let (_route, addr) = start("--web.write-timeout-secs=1");
+    let before = Instant::now();
+    let mut conn = connect(addr);
+    conn.set_write_timeout(Some(READ_GUARD)).unwrap();
+    let requests = b"GET /-/healthy HTTP/1.1\r\nhost: x\r\n\r\n".repeat(1000);
+
+    // A write blocks while the router takes no more requests, and fails once the router has
+    // closed the connection.
+    let failed = loop {
+        if let Err(err) = conn.write_all(&requests) {
+            break err.kind();
+        }
+        assert!(before.elapsed() < READ_GUARD, "not closed");
+    };
+
+    // The write guard fails with one of these two kinds, depending on the platform. Before it
+    // does, a write that ran into it can return a part written, so the time is checked too.
+    assert!(
+        !matches!(failed, ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        "not closed: {failed}"
+    );
+    let elapsed = before.elapsed();
+    assert!(elapsed >= Duration::from_secs(1) && elapsed < READ_GUARD);
 }
